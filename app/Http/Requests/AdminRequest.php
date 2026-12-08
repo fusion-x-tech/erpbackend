@@ -34,7 +34,7 @@ class AdminRequest extends FormRequest
             'country' => 'nullable',
             'currency' => 'nullable',
             'date' => 'nullable|date',
+            'business_type' => 'nullable|in:general,retail,manufacturing,services,automotive,contracting',
         ];
     }
 }
-

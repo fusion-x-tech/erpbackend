@@ -22,6 +22,7 @@ class AdminResource extends JsonResource
             'super_admin' => (bool) $this->super_admin,
             'tenant_id' => $this->tenant_id,
             'tenant_slug' => $this->tenant?->slug,
+            'business_type' => $this->tenant?->business_type ?? 'general',
             'logoUrl' => $this->getFirstMediaUrl('logo'),
             'logo' => new MediaResource($this->getFirstMedia('logo')),
             'logo_icon' => $this->getFirstMediaUrl('logo_icon'),

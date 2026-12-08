@@ -86,7 +86,11 @@ use Illuminate\Support\Facades\Route;
 
 Route::middleware(['auth:sanctum', 'resolve.tenant'])
     ->get('/user', function (Request $request) {
-        return $request->user();
+        $user = $request->user();
+        $user->setAttribute('business_type', $user->tenant_id
+            ? (\App\Models\Tenant::withoutGlobalScopes()->whereKey($user->tenant_id)->value('business_type') ?? 'general')
+            : 'general');
+        return $user;
     });
 
 
@@ -218,6 +222,8 @@ Route::middleware([
     Route::prefix('super-admin')->group(function () {
 
         Route::get('/audit-trail', [AuditTrailController::class, 'index']);
+        Route::get('/module-defaults', [SuperAdminTenantController::class, 'moduleDefaults']);
+        Route::patch('/module-defaults/{moduleKey}', [SuperAdminTenantController::class, 'updateModuleDefault']);
 
         Route::get('/overview', [
             SuperAdminOverviewController::class,
@@ -1253,6 +1259,7 @@ Route::middleware([
 Route::middleware([
     'auth:sanctum',
     'resolve.tenant',
+    'module.enabled:manufacturing',
 ])->prefix('manufacturing')->group(function () {
 
     Route::get('/dashboard', [
@@ -1351,6 +1358,7 @@ Route::middleware([
 Route::middleware([
     'auth:sanctum',
     'resolve.tenant',
+    'module.enabled:projects',
 ])->prefix('projects')->group(function () {
 
     Route::get('/dashboard', [
@@ -2451,7 +2459,7 @@ Route::middleware([
 ]);
 
 // Manufacturing v2 module: additive API for the revisioned, idempotent production workflows.
-Route::middleware(['auth:sanctum', 'resolve.tenant'])->prefix('manufacturing/v2')->group(function () {
+Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:manufacturing'])->prefix('manufacturing/v2')->group(function () {
     $c = \App\Http\Controllers\ManufacturingV2Controller::class;
     Route::get('overview', [$c, 'overview']); Route::get('reports', [$c, 'reports']);
     Route::get('boms', [$c,'bomIndex']); Route::post('boms', [$c,'bomStore']); Route::get('boms/{bomVersion}', [$c,'bomShow']); Route::put('boms/{bomVersion}', [$c,'bomUpdate']); Route::delete('boms/{bomVersion}', [$c,'bomDestroy']);

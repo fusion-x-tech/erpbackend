@@ -44,6 +44,8 @@ public function store(AdminRequest $request)
 {
     try {
         $data = $request->validated();
+        $requestedBusinessType = $data['business_type'] ?? 'general';
+        unset($data['business_type']);
         $actor = $request->user();
 
         /*
@@ -75,7 +77,7 @@ public function store(AdminRequest $request)
         */
         elseif (!$actor) {
 
-            $tenant = DB::transaction(function () use ($data): Tenant {
+            $tenant = DB::transaction(function () use ($data, $requestedBusinessType): Tenant {
 
                 /*
                 |--------------------------------------------------------------------------
@@ -101,6 +103,7 @@ public function store(AdminRequest $request)
                 $tenant = Tenant::withoutGlobalScopes()->create([
                     'name' => $data['name'] ?? $slug,
                     'slug' => $slug,
+                    'business_type' => $requestedBusinessType,
                     'status' => 'trial',
                     'plan' => 'trial',
                     'trial_starts_at' => now(),
@@ -114,12 +117,20 @@ public function store(AdminRequest $request)
                 |--------------------------------------------------------------------------
                 */
 
+                $activityModules = match ($tenant->business_type) {
+                    'manufacturing' => ['manufacturing', 'manufacturing_setup'],
+                    'contracting' => ['projects'],
+                    default => [],
+                };
+                $globalDefaults = DB::table('global_module_defaults')->pluck('is_enabled', 'module_key')->all();
                 foreach (TenantModule::available() as $moduleKey) {
+                    $activityModule = in_array($moduleKey, ['manufacturing', 'manufacturing_setup', 'projects'], true);
+                    $isEnabled = !$activityModule || (in_array($moduleKey, $activityModules, true) && (bool) ($globalDefaults[$moduleKey] ?? false));
 
                     TenantModule::withoutGlobalScopes()->create([
                         'tenant_id' => $tenant->id,
                         'module_key' => $moduleKey,
-                        'is_enabled' => true,
+                        'is_enabled' => $isEnabled,
                     ]);
                 }
 
@@ -341,7 +352,10 @@ public function store(AdminRequest $request)
                 'type' => 'employee',
                 'data' => array_merge(
                     (new EmployeeResource($employee))->resolve(),
-                    ['company_profile' => $this->companyProfileForTenant($employee->tenant_id)]
+                    [
+                        'company_profile' => $this->companyProfileForTenant($employee->tenant_id),
+                        'business_type' => Tenant::withoutGlobalScopes()->whereKey($employee->tenant_id)->value('business_type') ?? 'general',
+                    ]
                 ),
                 'token' => $token,
             ]);
@@ -399,7 +413,10 @@ public function store(AdminRequest $request)
                 'type' => 'employee',
                 'data' => array_merge(
                     (new EmployeeResource($user))->resolve(),
-                    ['company_profile' => $this->companyProfileForTenant($user->tenant_id)]
+                    [
+                        'company_profile' => $this->companyProfileForTenant($user->tenant_id),
+                        'business_type' => Tenant::withoutGlobalScopes()->whereKey($user->tenant_id)->value('business_type') ?? 'general',
+                    ]
                 ),
             ]);
         }

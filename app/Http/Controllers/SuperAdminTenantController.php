@@ -36,6 +36,10 @@ class SuperAdminTenantController extends Controller
         'automotive_service',
         'email', 'whatsapp', 'google_calendar', 'google_drive', 'tasks',
     ];
+    private const ACTIVITY_MODULES = [
+        'manufacturing' => ['manufacturing', 'manufacturing_setup'],
+        'contracting' => ['projects'],
+    ];
 
     public function index()
     {
@@ -55,6 +59,7 @@ class SuperAdminTenantController extends Controller
             'admin_name' => ['nullable', 'string', 'max:255'],
             'admin_email' => ['nullable', 'email', 'unique:admins,email'],
             'admin_password' => ['nullable', 'string', 'min:8'],
+            'business_type' => ['nullable', 'in:general,retail,manufacturing,services,automotive,contracting'],
         ]);
 
         if (($data['admin_email'] ?? null) && empty($data['admin_password'])) {
@@ -70,6 +75,7 @@ class SuperAdminTenantController extends Controller
                 'slug' => $slug,
                 'status' => $data['status'] ?? 'active',
                 'plan' => $data['plan'] ?? 'starter',
+                'business_type' => $data['business_type'] ?? 'general',
                 'trial_ends_at' => $data['trial_ends_at'] ?? null,
                 'subscription_status' => match ($data['status'] ?? 'active') {
                     'trial' => 'trial',
@@ -79,11 +85,15 @@ class SuperAdminTenantController extends Controller
                 },
             ]);
 
+            $globalDefaults = DB::table('global_module_defaults')->pluck('is_enabled', 'module_key')->all();
+            $activityModules = self::ACTIVITY_MODULES[$tenant->business_type] ?? [];
             foreach (self::MODULES as $moduleKey) {
+                $activityModule = in_array($moduleKey, ['manufacturing', 'manufacturing_setup', 'projects'], true);
+                $defaultEnabled = !$activityModule || (in_array($moduleKey, $activityModules, true) && (bool) ($globalDefaults[$moduleKey] ?? false));
                 TenantModule::withoutGlobalScopes()->create([
                     'tenant_id' => $tenant->id,
                     'module_key' => $moduleKey,
-                    'is_enabled' => true,
+                    'is_enabled' => $defaultEnabled,
                 ]);
             }
 
@@ -128,22 +138,21 @@ if (!empty($data['admin_email'])) {
     {
         abort_unless((bool) auth()->user()?->super_admin, 403);
         $data = $request->validate([
-            'status' => ['required', 'in:active,suspended,trial,expired'],
+            'status' => ['sometimes', 'required', 'in:active,suspended,trial,expired'],
+            'business_type' => ['sometimes', 'required', 'in:general,retail,manufacturing,services,automotive,contracting'],
         ]);
 
-        $subscriptionStatus = match ($data['status']) {
-            'trial' => 'trial',
-            'suspended' => 'suspended',
-            'expired' => 'expired',
-            default => 'active',
-        };
+        $updates = [];
+        if (array_key_exists('status', $data)) {
+            $updates['status'] = $data['status'];
+            $updates['subscription_status'] = match ($data['status']) {
+                'trial' => 'trial', 'suspended' => 'suspended', 'expired' => 'expired', default => 'active',
+            };
+        }
+        if (array_key_exists('business_type', $data)) $updates['business_type'] = $data['business_type'];
+        if ($updates !== []) $tenant->update($updates);
 
-        $tenant->update([
-            'status' => $data['status'],
-            'subscription_status' => $subscriptionStatus,
-        ]);
-
-        if ($data['status'] === 'suspended') {
+        if (($data['status'] ?? null) === 'suspended') {
             Admin::withoutGlobalScopes()->where('tenant_id', $tenant->id)->get()->each(fn (Admin $admin) => $admin->tokens()->delete());
             Employee::withoutGlobalScopes()->where('tenant_id', $tenant->id)->get()->each(fn (Employee $employee) => $employee->tokens()->delete());
         }
@@ -259,7 +268,11 @@ if (!empty($data['admin_email'])) {
                 ->where('tenant_id', $tenant->id)
                 ->where('module_key', $key)
                 ->first();
-            return ['module_key' => $key, 'is_enabled' => $record?->is_enabled ?? true];
+            $activityModules = self::ACTIVITY_MODULES[$tenant->business_type ?? 'general'] ?? [];
+            $activityModule = in_array($key, ['manufacturing', 'manufacturing_setup', 'projects'], true);
+            $isEnabled = $record?->is_enabled ?? (!$activityModule || in_array($key, $activityModules, true));
+            if ($activityModule && !in_array($key, $activityModules, true)) $isEnabled = false;
+            return ['module_key' => $key, 'is_enabled' => (bool) $isEnabled];
         });
         return response()->json(['data' => $modules]);
     }
@@ -279,6 +292,41 @@ if (!empty($data['admin_email'])) {
         return response()->json(['data' => $module]);
     }
 
+    public function moduleDefaults()
+    {
+        abort_unless((bool) auth()->user()?->super_admin, 403);
+        $keys = ['manufacturing', 'manufacturing_setup', 'projects'];
+        $stored = DB::table('global_module_defaults')->pluck('is_enabled', 'module_key');
+        return response()->json(['data' => collect($keys)->map(fn (string $key): array => [
+            'module_key' => $key,
+            'is_enabled' => (bool) ($stored[$key] ?? false),
+        ])]);
+    }
+
+    public function updateModuleDefault(Request $request, string $moduleKey)
+    {
+        abort_unless((bool) auth()->user()?->super_admin, 403);
+        abort_unless(in_array($moduleKey, ['manufacturing', 'manufacturing_setup', 'projects'], true), 404);
+        $validated = $request->validate([
+            'is_enabled' => ['required', 'boolean'],
+            'apply_to_all' => ['sometimes', 'boolean'],
+        ]);
+        DB::table('global_module_defaults')->updateOrInsert(
+            ['module_key' => $moduleKey],
+            ['is_enabled' => $validated['is_enabled'], 'updated_at' => now(), 'created_at' => now()],
+        );
+        if (($validated['apply_to_all'] ?? false) === true) {
+            foreach (DB::table('tenants')->pluck('id') as $tenantId) {
+                TenantModule::withoutGlobalScopes()->updateOrCreate(
+                    ['tenant_id' => $tenantId, 'module_key' => $moduleKey],
+                    ['is_enabled' => $validated['is_enabled']],
+                );
+            }
+        }
+        activity()->causedBy(auth()->user())->withProperties($validated + ['module_key' => $moduleKey])->log('global module default updated');
+        return response()->json(['data' => ['module_key' => $moduleKey, 'is_enabled' => (bool) $validated['is_enabled']]]);
+    }
+
     public function enabledModules()
     {
         $user = auth()->user();
@@ -286,12 +334,18 @@ if (!empty($data['admin_email'])) {
         if ((bool) ($user->super_admin ?? false)) {
             return response()->json(['data' => self::MODULES]);
         }
+        $tenant = $user->tenant_id ? Tenant::withoutGlobalScopes()->find($user->tenant_id) : null;
+        $activityModules = self::ACTIVITY_MODULES[$tenant?->business_type ?? 'general'] ?? [];
         $configured = TenantModule::query()
             ->where('tenant_id', $user->tenant_id)
             ->pluck('is_enabled', 'module_key');
         return response()->json([
             'data' => collect(self::MODULES)
-                ->filter(fn (string $key): bool => !array_key_exists($key, $configured->all()) || (bool) $configured[$key])
+                ->filter(function (string $key) use ($configured, $activityModules): bool {
+                    if (in_array($key, ['manufacturing', 'manufacturing_setup', 'projects'], true)
+                        && !in_array($key, $activityModules, true)) return false;
+                    return !array_key_exists($key, $configured->all()) || (bool) $configured[$key];
+                })
                 ->values(),
         ]);
     }

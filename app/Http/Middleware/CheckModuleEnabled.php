@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Models\TenantModule;
+use App\Models\Tenant;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -36,6 +37,13 @@ class CheckModuleEnabled
         }
         if (!$user->tenant_id) {
             return response()->json(['message' => 'Tenant is not configured.'], 403);
+        }
+        $activity = Tenant::withoutGlobalScopes()->whereKey($user->tenant_id)->value('business_type') ?? 'general';
+        if (in_array($module, ['manufacturing', 'manufacturing_setup'], true) && $activity !== 'manufacturing') {
+            return response()->json(['message' => 'This module is not available for your business activity.'], 403);
+        }
+        if ($module === 'projects' && $activity !== 'contracting') {
+            return response()->json(['message' => 'This module is not available for your business activity.'], 403);
         }
         $enabled = TenantModule::query()
             ->where('tenant_id', $user->tenant_id)
