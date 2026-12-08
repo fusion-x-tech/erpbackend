@@ -1981,6 +1981,11 @@ Route::middleware([
     'resolve.tenant',
 ])->group(function () {
 
+    Route::post('/purchases-invoices/read-supplier-invoice', [
+        PurchaseInvoiceController::class,
+        'readSupplierInvoice'
+    ]);
+
     Route::post('/purchases-invoices/store', [
         PurchaseInvoiceController::class,
         'store'

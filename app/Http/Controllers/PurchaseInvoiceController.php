@@ -12,6 +12,7 @@ use App\Models\PurchaseInvoicePayment;
 use App\Models\Treasury;
 use App\Models\TreasuryTransaction;
 use App\Models\User;
+use App\Services\SupplierInvoiceReader;
 use App\Services\WorkflowPostingService;
 use App\Services\InventoryMovementService;
 use Illuminate\Database\Eloquent\Model;
@@ -22,6 +23,31 @@ use Illuminate\Support\Str;
 
 class PurchaseInvoiceController extends Controller
 {
+
+
+    public function readSupplierInvoice(Request $request, SupplierInvoiceReader $reader)
+    {
+        $validated = $request->validate([
+            'file' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png,webp', 'max:10240'],
+        ]);
+
+        try {
+            return response()->json([
+                'result' => 'Success',
+                'data' => $reader->read($validated['file']),
+            ]);
+        } catch (\Throwable $exception) {
+            Log::warning('Supplier invoice reading failed', [
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+            ]);
+
+            return response()->json([
+                'result' => 'Error',
+                'message' => 'تعذر قراءة الفاتورة. تأكد من وضوح الملف وإعداد خدمة الذكاء الاصطناعي ثم حاول مرة أخرى.',
+            ], 422);
+        }
+    }
 
 
     public function store(PurchaseInvoiceRequest $request, WorkflowPostingService $posting)
