@@ -8,6 +8,7 @@ use App\Models\Role;
 use App\Models\Tenant;
 use App\Models\TenantModule;
 use App\Services\GoogleCalendarService;
+use App\Services\TenantDefaultsProvisioner;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
@@ -129,6 +130,7 @@ class GoogleAuthController extends Controller
                 'trial_ends_at' => now()->addDays(5),
                 'subscription_status' => 'trial',
             ]);
+            app(TenantDefaultsProvisioner::class)->provision($tenant);
             foreach (TenantModule::available() as $moduleKey) {
                 TenantModule::withoutGlobalScopes()->create([
                     'tenant_id' => $tenant->id,
@@ -155,6 +157,7 @@ class GoogleAuthController extends Controller
                 'name' => $name,
                 'email' => $email,
                 'password' => Hash::make(Str::random(48)),
+                'currency' => TenantDefaultsProvisioner::DEFAULT_CURRENCY_CODE,
                 'active' => true,
                 'super_admin' => false,
             ]);

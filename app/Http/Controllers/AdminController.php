@@ -11,6 +11,7 @@ use App\Models\Admin;
 use App\Models\Employee;
 use App\Models\Tenant;
 use App\Models\TenantModule;
+use App\Services\TenantDefaultsProvisioner;
 use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -174,6 +175,8 @@ public function store(AdminRequest $request)
                     }
                 }
 
+                app(TenantDefaultsProvisioner::class)->provision($tenant);
+
                 return $tenant;
             });
 
@@ -185,6 +188,7 @@ public function store(AdminRequest $request)
 
             $data['tenant_id'] = $tenant->id;
             $data['super_admin'] = false;
+            $data['currency'] = $data['currency'] ?? TenantDefaultsProvisioner::DEFAULT_CURRENCY_CODE;
 
             /*
             |--------------------------------------------------------------------------

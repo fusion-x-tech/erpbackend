@@ -7,6 +7,7 @@ use App\Models\Role;
 use App\Models\Tenant;
 use App\Models\TenantModule;
 use App\Models\Permission;
+use App\Services\TenantDefaultsProvisioner;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -23,8 +24,9 @@ class TrialSignupController extends Controller
             $tenant=Tenant::withoutGlobalScopes()->create(['name'=>$data['company_name'],'slug'=>$slug,'status'=>'trial','subscription_status'=>'trial','plan'=>'trial','trial_starts_at'=>$starts,'trial_ends_at'=>$ends]);
             foreach (TenantModule::available() as $key) TenantModule::withoutGlobalScopes()->create(['tenant_id'=>$tenant->id,'module_key'=>$key,'is_enabled'=>true]);
             $roles = $this->seedTenantRoles($tenant->id);
+            app(TenantDefaultsProvisioner::class)->provision($tenant);
             $role = $roles['Admin'];
-            $admin=Admin::withoutGlobalScopes()->create(['tenant_id'=>$tenant->id,'role_id'=>$role?->id,'name'=>$data['full_name'],'email'=>$data['email'],'phone'=>$data['phone'] ?? null,'password'=>Hash::make($data['password']),'active'=>true,'super_admin'=>false]);
+            $admin=Admin::withoutGlobalScopes()->create(['tenant_id'=>$tenant->id,'role_id'=>$role?->id,'name'=>$data['full_name'],'email'=>$data['email'],'phone'=>$data['phone'] ?? null,'password'=>Hash::make($data['password']),'active'=>true,'super_admin'=>false,'currency'=>TenantDefaultsProvisioner::DEFAULT_CURRENCY_CODE]);
             return [$tenant,$admin];
         });
         [$tenant,$admin]=$tenant;

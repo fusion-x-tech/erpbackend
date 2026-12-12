@@ -6,17 +6,13 @@ use App\Models\Admin;
 use App\Models\Employee;
 use App\Models\Tenant;
 use App\Models\TenantModule;
-use App\Models\Branch;
-use App\Models\Warehouse;
-use App\Models\Treasury;
-use App\Models\Currency;
-use App\Models\Tax;
 use App\Models\Category;
 use App\Models\Color;
 use App\Models\Size;
 use App\Models\Unit;
 use App\Models\Product;
 use App\Models\ProductUnit;
+use App\Services\TenantDefaultsProvisioner;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -109,6 +105,7 @@ if (!empty($data['admin_email'])) {
         'name' => $data['admin_name'] ?? $data['admin_email'],
         'email' => $data['admin_email'],
         'password' => Hash::make($data['admin_password']),
+        'currency' => TenantDefaultsProvisioner::DEFAULT_CURRENCY_CODE,
         'active' => true,
         'super_admin' => false,
     ]);
@@ -388,70 +385,9 @@ private function createDefaultRolesForTenant(Tenant $tenant): array
 
     private function createDefaultTenantData(Tenant $tenant): void
     {
-        $branch = Branch::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'code' => 'MAIN'],
-            [
-                'name' => 'الفرع الرئيسي',
-                'phone' => null,
-                'address' => null,
-                'manager' => null,
-                'active' => true,
-                'main_branch' => true,
-            ],
-        );
-
-        $warehouse = Warehouse::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'code' => 'MAIN'],
-            [
-                'branch_id' => $branch->id,
-                'name' => 'المخزن الرئيسي',
-                'phone' => null,
-                'address' => null,
-                'manager' => null,
-                'note' => null,
-                'active' => true,
-                'main_branch' => true,
-            ],
-        );
-
-        $currency = Currency::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'code' => 'EGP'],
-            [
-                'name' => 'جنيه مصري',
-                'symbol' => 'ج.م',
-                'exchange_rate' => '1',
-                'active' => true,
-                'default' => true,
-            ],
-        );
-
-        Treasury::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'code' => 'MAIN-TREASURY'],
-            [
-                'branch_id' => $branch->id,
-                'name' => 'الخزينة الرئيسية',
-                'balance' => 0,
-                'currency' => 'EGP',
-                'is_main' => true,
-                'currencies' => [
-                    [
-                        'currency_id' => $currency->id,
-                        'balance' => 0,
-                        'is_main' => true,
-                    ],
-                ],
-                'notes' => 'تم إنشاء الخزينة الرئيسية تلقائيا عند إنشاء نسخة الشركة.',
-            ],
-        );
-
-        Tax::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'name' => 'ضريبة صفرية'],
-            [
-                'rate' => '0',
-                'active' => true,
-                'default' => true,
-            ],
-        );
+        $defaults = app(TenantDefaultsProvisioner::class)->provision($tenant);
+        $branch = $defaults['branch'];
+        $warehouse = $defaults['warehouse'];
 
         $category = Category::withoutGlobalScopes()->firstOrCreate(
             ['tenant_id' => $tenant->id, 'name' => 'عام'],
