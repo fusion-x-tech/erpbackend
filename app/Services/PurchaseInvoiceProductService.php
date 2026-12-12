@@ -25,7 +25,7 @@ class PurchaseInvoiceProductService
                 $this->fail('المنتج المحدد غير موجود في شركة المستخدم الحالية.', 'The selected product is not available in the current company.');
             }
         } else {
-            $product = $this->findByIdentity($approved);
+            $product = $this->findExisting(array_merge($line, $approved));
         }
 
         $created = false;
@@ -78,7 +78,7 @@ class PurchaseInvoiceProductService
         return ['product' => $product, 'unit_id' => $unitId, 'created' => $created];
     }
 
-    private function findByIdentity(array $identity): ?Product
+    public function findExisting(array $identity): ?Product
     {
         $barcode = trim((string) ($identity['barcode'] ?? ''));
         if ($barcode !== '') {
@@ -106,9 +106,13 @@ class PurchaseInvoiceProductService
         if ($name === '') return null;
 
         $unitId = $this->resolveUnitId($identity['unit_id'] ?? null, $identity['unit'] ?? null);
+        $identityName = mb_strtolower(trim((string) ($identity['name'] ?? '')));
         $candidates = Product::query()->withoutGlobalScope('branch')
             ->with(['units.unit'])
-            ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower(trim((string) ($identity['name'] ?? '')))])
+            ->where(function ($query) use ($identityName): void {
+                $query->whereRaw('LOWER(TRIM(name)) = ?', [$identityName])
+                    ->orWhereRaw('LOWER(TRIM(name_ar)) = ?', [$identityName]);
+            })
             ->get();
 
         foreach ($candidates as $candidate) {

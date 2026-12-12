@@ -78,8 +78,8 @@ class PurchaseInvoiceRequest extends FormRequest
             'items.*.barcode' => 'nullable|string|max:100',
             'items.*.sku' => 'nullable|string|max:100',
             'items.*.new_product' => 'nullable|array',
-            'items.*.new_product.approved' => 'required_with:items.*.new_product|accepted',
-            'items.*.new_product.name' => 'required_with:items.*.new_product|string|max:255',
+            'items.*.new_product.approved' => 'nullable|boolean',
+            'items.*.new_product.name' => 'nullable|string|max:255',
             'items.*.new_product.original_name' => 'nullable|string|max:255',
             'items.*.new_product.barcode' => 'nullable|string|max:100',
             'items.*.new_product.sku' => 'nullable|string|max:100',
@@ -98,11 +98,22 @@ class PurchaseInvoiceRequest extends FormRequest
             ],
             'items.*' => [function ($attribute, $value, $fail) {
                 if (!is_array($value)) return;
-                if (empty($value['product_id']) && empty($value['new_product']['approved'])) {
-                    $arabic = str_starts_with(strtolower((string) $this->header('Accept-Language', 'en')), 'ar');
+                if (!empty($value['product_id'])) return;
+
+                $identity = array_merge($value, $value['new_product'] ?? []);
+                $existingProduct = app(\App\Services\PurchaseInvoiceProductService::class)->findExisting($identity);
+                if ($existingProduct) return;
+
+                $arabic = str_starts_with(strtolower((string) $this->header('Accept-Language', 'en')), 'ar');
+                if (empty($value['new_product']['approved'])) {
                     $fail($arabic
-                        ? 'يجب ربط بند الفاتورة بمنتج موجود أو الموافقة على إنشاء منتج جديد.'
-                        : 'Link the invoice line to an existing product or approve creating a new product.');
+                        ? 'لم يتم العثور على منتج مطابق. راجع الصنف ووافق على إنشاء منتج جديد.'
+                        : 'No matching product was found. Review the line and approve creating a new product.');
+                    return;
+                }
+
+                if (empty(trim((string) ($value['new_product']['name'] ?? '')))) {
+                    $fail($arabic ? 'اسم المنتج الجديد مطلوب.' : 'The new product name is required.');
                 }
             }],
         ];
