@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\PurchaseInvoiceRequest;
+use App\Exceptions\PurchaseInvoiceWorkflowException;
 use App\Http\Resources\PurchaseInvoiceResource;
 use App\Models\Admin;
 use App\Models\Product;
@@ -27,6 +28,7 @@ class PurchaseInvoiceController extends Controller
 
     public function readSupplierInvoice(Request $request, SupplierInvoiceReader $reader)
     {
+        $arabic = str_starts_with(strtolower((string) $request->header('Accept-Language', 'en')), 'ar');
         $validated = $request->validate([
             'file' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png,webp', 'max:10240'],
         ]);
@@ -44,7 +46,9 @@ class PurchaseInvoiceController extends Controller
 
             return response()->json([
                 'result' => 'Error',
-                'message' => 'تعذر قراءة الفاتورة. تأكد من وضوح الملف وإعداد خدمة الذكاء الاصطناعي ثم حاول مرة أخرى.',
+                'message' => $arabic
+                    ? 'تعذر قراءة الفاتورة. تأكد من وضوح الملف وإعداد خدمة الذكاء الاصطناعي ثم حاول مرة أخرى.'
+                    : 'Could not read the invoice. Check the file clarity and AI service configuration, then try again.',
             ], 422);
         }
     }
@@ -55,6 +59,15 @@ class PurchaseInvoiceController extends Controller
         DB::beginTransaction();
 
         try {
+            $idempotencyKey = (string) $request->input('idempotency_key');
+            $existingInvoice = $idempotencyKey !== ''
+                ? PurchaseInvoice::query()->where('idempotency_key', $idempotencyKey)->first()
+                : null;
+            if ($existingInvoice) {
+                DB::rollBack();
+                return $this->purchaseInvoiceCreatedResponse($existingInvoice, null);
+            }
+
             // ============================================================
             // رقم الفاتورة (مع التأكد إنه مش مكرر)
             // ============================================================
@@ -105,6 +118,7 @@ class PurchaseInvoiceController extends Controller
             // ============================================================
             $invoice = PurchaseInvoice::create([
                 'invoice_number'   => $invoiceNumber,
+                'idempotency_key'  => $idempotencyKey,
                 'supplier_id'      => $request->supplier_id,
                 'branch_id'        => $request->branch_id,
                 'warehouse_id'     => $request->warehouse_id,
@@ -127,6 +141,14 @@ class PurchaseInvoiceController extends Controller
             // البنود + حركة المخزون + تثبيت تكلفة المنتج على سعر الشراء
             // ============================================================
             foreach ($request->items as $item) {
+                $resolvedProduct = app(\App\Services\PurchaseInvoiceProductService::class)->resolve(
+                    $item,
+                    (int) $request->supplier_id,
+                    $invoice,
+                );
+                $item['product_id'] = (int) $resolvedProduct['product']->id;
+                $item['unit_id'] = $resolvedProduct['unit_id'];
+
                 $lineSubtotal = $item['quantity'] * $item['price'];
                 $lineDiscount = $lineSubtotal * (($item['discount'] ?? 0) / 100);
                 $lineTax      = $item['tax'] ?? 0;
@@ -170,6 +192,7 @@ class PurchaseInvoiceController extends Controller
                     'warehouse_id'    => $request->warehouse_id,
                     'movement_type'   => 'purchase',
                     'quantity_delta'  => $item['quantity'],
+                    'unit_cost'       => $item['price'],
                     'reference_type'  => PurchaseInvoice::class,
                     'reference_id'    => $invoice->id,
                     'notes'           => "Purchase invoice {$invoice->invoice_number}",
@@ -199,6 +222,13 @@ class PurchaseInvoiceController extends Controller
                         'cost' => round((float) $item['price'], 2),
                         'updated_at' => now(),
                     ]);
+
+                if ($productUnitId) {
+                    DB::table('product_units')->where('id', $productUnitId)->update([
+                        'cost_price' => round((float) $item['price'], 2),
+                        'updated_at' => now(),
+                    ]);
+                }
             }
 
             // ============================================================
@@ -277,29 +307,16 @@ class PurchaseInvoiceController extends Controller
 
             DB::commit();
 
-            return response()->json([
-                'data' => new PurchaseInvoiceResource(
-                    $invoice->load(
-                        'supplier',
-                        'branch',
-                        'warehouse',
-                        'currency',
-                        'tax',
-                        'treasury',
-                        'items.product',
-                        'items.unit',
-                        'items.color',
-                        'items.size',
-                    )
-                ),
-                // للتأكد إن الحركة اتسجلت فعلاً
-                'treasury_transaction_id' => $treasuryTransaction?->id,
-                'result'  => 'Success',
-                'message' => 'Purchase invoice created successfully',
-                'status'  => 200,
-            ]);
+            return $this->purchaseInvoiceCreatedResponse($invoice, $treasuryTransaction?->id);
         } catch (\Throwable $e) {
             DB::rollBack();
+
+            $existingInvoice = $request->filled('idempotency_key')
+                ? PurchaseInvoice::query()->where('idempotency_key', $request->input('idempotency_key'))->first()
+                : null;
+            if ($existingInvoice) {
+                return $this->purchaseInvoiceCreatedResponse($existingInvoice, null);
+            }
 
             Log::error('Purchase invoice creation failed', [
                 'error' => $e->getMessage(),
@@ -308,14 +325,35 @@ class PurchaseInvoiceController extends Controller
                 'trace' => $e->getTraceAsString(),
             ]);
 
+            $locale = (string) $request->header('Accept-Language', 'en');
+            $message = $e instanceof PurchaseInvoiceWorkflowException
+                ? $e->forLocale($locale)
+                : (str_starts_with(strtolower($locale), 'ar')
+                    ? 'تعذر حفظ فاتورة المشتريات. راجع البيانات وحاول مرة أخرى.'
+                    : 'Could not save the purchase invoice. Review the data and try again.');
+
             return response()->json([
                 'result'  => 'Error',
-                'message' => 'Failed to create purchase invoice',
+                'message' => $message,
                 'error'   => config('app.debug') ? $e->getMessage() : null,
             ], 500);
         }
     }
- 
+
+    private function purchaseInvoiceCreatedResponse(PurchaseInvoice $invoice, ?int $treasuryTransactionId)
+    {
+        return response()->json([
+            'data' => new PurchaseInvoiceResource($invoice->load(
+                'supplier', 'branch', 'warehouse', 'currency', 'tax', 'treasury',
+                'items.product', 'items.unit', 'items.color', 'items.size',
+            )),
+            'treasury_transaction_id' => $treasuryTransactionId,
+            'result' => 'Success',
+            'message' => 'Purchase invoice created successfully',
+            'status' => 200,
+        ]);
+    }
+
     // ========== show ==========
     public function show($id)
     {

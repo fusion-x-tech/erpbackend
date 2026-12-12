@@ -39,14 +39,16 @@ class PurchaseInvoiceRequest extends FormRequest
             'note' => 'nullable|string',
 
             'paid_amount' => 'nullable|numeric|min:0',
+            'idempotency_key' => 'nullable|uuid',
 
             'items' => 'required|array|min:1',
 
             // ✅ التحقق من أن المنتج مش خدمة (زي غسيل السيارة)
             'items.*.product_id' => [
-                'required',
-                'exists:products,id',
+                'nullable',
+                'integer',
                 function ($attribute, $value, $fail) {
+                    if (!$value) return;
                     // نتحقق إن المنتج مش مرتبط بخدمة من نوع service
                     $isService = AutomotiveService::query()
                         ->where('product_id', $value)
@@ -54,16 +56,15 @@ class PurchaseInvoiceRequest extends FormRequest
                         ->exists();
 
                     if ($isService) {
+                        $arabic = str_starts_with(strtolower((string) $this->header('Accept-Language', 'en')), 'ar');
                         // نجيب اسم المنتج عشان الرسالة تكون أوضح
                         $productName = \App\Models\Product::query()
                             ->where('id', $value)
                             ->value('name');
 
-                        $fail(
-                            $productName
-                                ? "المنتج \"{$productName}\" خدمة ولا يمكن إضافته إلى فاتورة مشتريات."
-                                : 'لا يمكن إضافة خدمة إلى فاتورة مشتريات.'
-                        );
+                        $fail($arabic
+                            ? ($productName ? "المنتج \"{$productName}\" خدمة ولا يمكن إضافته إلى فاتورة مشتريات." : 'لا يمكن إضافة خدمة إلى فاتورة مشتريات.')
+                            : ($productName ? "Product \"{$productName}\" is a service and cannot be added to a purchase invoice." : 'Services cannot be added to a purchase invoice.'));
                     }
                 },
             ],
@@ -73,6 +74,20 @@ class PurchaseInvoiceRequest extends FormRequest
             'items.*.discount' => 'nullable|numeric|min:0|max:100',
             'items.*.tax' => 'nullable|numeric|min:0',
             'items.*.unit_id' => 'nullable|exists:units,id',
+            'items.*.unit_label' => 'nullable|string|max:60',
+            'items.*.barcode' => 'nullable|string|max:100',
+            'items.*.sku' => 'nullable|string|max:100',
+            'items.*.new_product' => 'nullable|array',
+            'items.*.new_product.approved' => 'required_with:items.*.new_product|accepted',
+            'items.*.new_product.name' => 'required_with:items.*.new_product|string|max:255',
+            'items.*.new_product.original_name' => 'nullable|string|max:255',
+            'items.*.new_product.barcode' => 'nullable|string|max:100',
+            'items.*.new_product.sku' => 'nullable|string|max:100',
+            'items.*.new_product.unit' => 'nullable|string|max:60',
+            'items.*.new_product.unit_id' => 'nullable|exists:units,id',
+            'items.*.new_product.sale_price' => 'nullable|numeric|min:0',
+            'items.*.new_product.category_id' => 'nullable|exists:categories,id',
+            'items.*.new_product.create_unit' => 'nullable|boolean',
             'items.*.color_id' => 'nullable|exists:colors,id',
             // This installation stores color/size variants without a product_variants table.
             // Do not make validation query a table that is not part of the deployed schema.
@@ -81,19 +96,30 @@ class PurchaseInvoiceRequest extends FormRequest
                 'integer',
                 ...(Schema::hasTable('product_variants') ? ['exists:product_variants,id'] : []),
             ],
+            'items.*' => [function ($attribute, $value, $fail) {
+                if (!is_array($value)) return;
+                if (empty($value['product_id']) && empty($value['new_product']['approved'])) {
+                    $arabic = str_starts_with(strtolower((string) $this->header('Accept-Language', 'en')), 'ar');
+                    $fail($arabic
+                        ? 'يجب ربط بند الفاتورة بمنتج موجود أو الموافقة على إنشاء منتج جديد.'
+                        : 'Link the invoice line to an existing product or approve creating a new product.');
+                }
+            }],
         ];
     }
 
     public function messages()
     {
+        $arabic = str_starts_with(strtolower((string) $this->header('Accept-Language', 'en')), 'ar');
         return [
-            'due_date.after_or_equal' => 'تاريخ الاستحقاق يجب أن يكون بعد أو يساوي تاريخ الفاتورة.',
-            'payment_method.in' => 'طريقة الدفع يجب أن تكون cash, credit, أو check',
-            'items.*.discount.max' => 'نسبة الخصم لا تتجاوز 100%',
-            'items.*.quantity.min' => 'الكمية يجب أن تكون 1 على الأقل',
-            'items.*.unit_id.exists' => 'الوحدة المحددة غير موجودة. اترك الوحدة فارغة لاستخدام وحدة المنتج الأساسية.',
-            'items.*.product_id.required' => 'يجب اختيار منتج لكل بند.',
-            'items.*.product_id.exists' => 'المنتج المحدد غير موجود.',
+            'due_date.after_or_equal' => $arabic ? 'تاريخ الاستحقاق يجب أن يكون بعد أو يساوي تاريخ الفاتورة.' : 'The due date must be on or after the invoice date.',
+            'payment_method.in' => $arabic ? 'طريقة الدفع يجب أن تكون نقدًا أو آجلًا أو شيكًا.' : 'Payment method must be cash, credit, or check.',
+            'items.*.discount.max' => $arabic ? 'نسبة الخصم لا تتجاوز 100%.' : 'Discount cannot exceed 100%.',
+            'items.*.quantity.min' => $arabic ? 'الكمية يجب أن تكون 1 على الأقل.' : 'Quantity must be at least 1.',
+            'items.*.unit_id.exists' => $arabic ? 'الوحدة المحددة غير موجودة. اترك الوحدة فارغة لاستخدام وحدة المنتج الأساسية.' : 'The selected unit does not exist. Leave it empty to use the product base unit.',
+            'items.*.new_product.approved.accepted' => $arabic ? 'يجب الموافقة على إنشاء المنتج الجديد.' : 'Approval is required to create the new product.',
+            'items.*.new_product.name.required_with' => $arabic ? 'اسم المنتج الجديد مطلوب.' : 'The new product name is required.',
+            'items.*.new_product.unit_id.exists' => $arabic ? 'الوحدة المحددة غير موجودة.' : 'The selected unit does not exist.',
         ];
     }
 }

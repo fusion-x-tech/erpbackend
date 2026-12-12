@@ -88,6 +88,13 @@ class Product extends BaseModel
         return $this->hasMany(PurchaseInvoiceItem::class);
     }
 
+    public function suppliers()
+    {
+        return $this->belongsToMany(Supplier::class, 'product_supplier')
+            ->withPivot('tenant_id')
+            ->withTimestamps();
+    }
+
     public function invoiceItems()
     {
         return $this->hasMany(InvoiceItem::class);

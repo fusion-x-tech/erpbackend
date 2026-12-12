@@ -31,13 +31,13 @@ Return exactly one JSON object with this schema:
   "tax_total": number|null,
   "total": number|null,
   "items": [
-    {"product_name": string, "sku": string|null, "quantity": number|null,
+    {"product_name": string, "suggested_name": string|null, "barcode": string|null, "sku": string|null, "quantity": number|null,
      "unit": string|null, "unit_price": number|null,
      "discount_percent": number|null, "tax_percent": number|null,
      "tax_amount": number|null}
   ]
 }
-Use null for unreadable/missing values. Do not infer product identities. Preserve the printed supplier and product names. Convert dates to ISO format when unambiguous. For tax_percent, return a percentage if explicitly printed; otherwise use null. Do not include totals or taxes as item rows.
+Use null for unreadable/missing values. Do not infer product identities. Preserve the printed supplier and product names in product_name. suggested_name is an optional spelling/spacing normalization proposal only; leave null if uncertain. Never treat suggested_name as a confirmed catalog identity. Extract a printed barcode when present. Convert dates to ISO format when unambiguous. For tax_percent, return a percentage if explicitly printed; otherwise use null. Do not include totals or taxes as item rows.
 PROMPT;
 
         $response = Http::connectTimeout(5)
@@ -82,6 +82,10 @@ PROMPT;
 
             return [
                 'product_name' => mb_substr(trim($item['product_name']), 0, 250),
+                'suggested_name' => is_string($item['suggested_name'] ?? null) && trim($item['suggested_name']) !== ''
+                    ? mb_substr(trim($item['suggested_name']), 0, 250)
+                    : null,
+                'barcode' => is_string($item['barcode'] ?? null) ? mb_substr(trim($item['barcode']), 0, 100) : null,
                 'sku' => is_string($item['sku'] ?? null) ? mb_substr(trim($item['sku']), 0, 100) : null,
                 'quantity' => is_numeric($item['quantity'] ?? null) ? max(0, (float) $item['quantity']) : null,
                 'unit' => is_string($item['unit'] ?? null) ? mb_substr(trim($item['unit']), 0, 60) : null,
