@@ -878,6 +878,8 @@ Route::middleware([
         ProductController::class,
         'index'
     ]);
+    Route::get('/products/quick-edit', [ProductController::class, 'quickEditIndex']);
+    Route::put('/products/{product}/quick-edit', [ProductController::class, 'quickEditUpdate']);
     Route::get('/product/low-stock-alerts', [
         ProductController::class,
         'lowStockAlerts'

@@ -23,6 +23,8 @@ use App\Models\ProductUnitColor;
 use App\Models\ProductWarehouse;
 use App\Models\ProductBranchPrice;
 use App\Models\Branch;
+use App\Models\Warehouse;
+use App\Services\InventoryMovementService;
 
 class ProductController extends BaseController
 {
@@ -32,6 +34,159 @@ class ProductController extends BaseController
     public function __construct(ProductRepositoryInterface $pattern)
     {
         $this->crudRepository = $pattern;
+    }
+
+    public function quickEditIndex(Request $request)
+    {
+        $validated = $request->validate([
+            'search' => ['nullable', 'string', 'max:150'],
+            'page' => ['nullable', 'integer', 'min:1'],
+        ]);
+
+        $query = Product::query()->select([
+            'products.id', 'products.name', 'products.sku', 'products.barcode',
+            'products.stock', 'products.price', 'products.cost',
+        ]);
+        if (Schema::hasColumn('products', 'name_ar')) {
+            $query->addSelect('products.name_ar');
+        }
+        $search = trim((string) ($validated['search'] ?? ''));
+        if ($search !== '') {
+            $query->where(function ($builder) use ($search): void {
+                $builder->where('products.name', 'LIKE', '%' . $search . '%')
+                    ->orWhere('products.sku', 'LIKE', '%' . $search . '%')
+                    ->orWhere('products.barcode', 'LIKE', '%' . $search . '%');
+                if (Schema::hasColumn('products', 'name_ar')) {
+                    $builder->orWhere('products.name_ar', 'LIKE', '%' . $search . '%');
+                }
+            });
+        }
+
+        $products = $query->orderBy('products.name')->paginate(10);
+        $rows = collect($products->items())->map(static fn (Product $product): array => [
+            'id' => (int) $product->id,
+            'name' => (string) $product->name,
+            'name_ar' => $product->name_ar,
+            'sku' => $product->sku,
+            'barcode' => $product->barcode,
+            'stock' => (float) $product->stock,
+            'price' => (float) $product->price,
+            'cost' => (float) $product->cost,
+        ])->values();
+
+        return response()->json([
+            'data' => $rows,
+            'meta' => [
+                'current_page' => $products->currentPage(),
+                'last_page' => $products->lastPage(),
+                'per_page' => 10,
+                'total' => $products->total(),
+            ],
+        ]);
+    }
+
+    public function quickEditUpdate(Request $request, Product $product, InventoryMovementService $movements)
+    {
+        $data = $request->validate([
+            'stock' => ['sometimes', 'numeric', 'min:0'],
+            'price' => ['sometimes', 'numeric', 'min:0'],
+            'cost' => ['sometimes', 'numeric', 'min:0'],
+        ]);
+        if ($data === []) {
+            return response()->json(['message' => 'Submit at least one value to update.'], 422);
+        }
+
+        $updated = DB::transaction(function () use ($request, $product, $data, $movements): Product {
+            $lockedProduct = Product::query()->lockForUpdate()->findOrFail($product->id);
+            $tenantId = (int) ($lockedProduct->tenant_id ?: auth()->user()?->tenant_id ?: 0);
+
+            if (array_key_exists('stock', $data)) {
+                $warehouseStocks = DB::table('product_warehouse')
+                    ->where('product_id', $lockedProduct->id)
+                    ->lockForUpdate()
+                    ->get(['warehouse_id', 'stock']);
+                $warehouseTotal = (float) $warehouseStocks->sum(fn ($row) => (float) $row->stock);
+                if ($warehouseStocks->isNotEmpty() && abs($warehouseTotal - (float) $lockedProduct->stock) > 0.001) {
+                    $message = str_starts_with((string) $request->getLocale(), 'ar')
+                        ? 'رصيد المنتج لا يطابق مجموع أرصدة المخازن. سوِّ الأرصدة أولاً ثم أعد المحاولة.'
+                        : 'Product stock does not match the warehouse balances. Reconcile inventory before trying again.';
+                    abort(409, $message);
+                }
+                $currentStock = $warehouseStocks->isNotEmpty()
+                    ? $warehouseTotal
+                    : (float) $lockedProduct->stock;
+                $targetStock = round((float) $data['stock'], 3);
+                $delta = round($targetStock - $currentStock, 3);
+                $unitCost = (float) ($data['cost'] ?? $lockedProduct->cost ?? 0);
+
+                $applyAdjustment = function (float $quantityDelta, ?int $warehouseId) use ($lockedProduct, $tenantId, $unitCost, $movements): void {
+                    if (abs($quantityDelta) < 0.0005) return;
+                    $movements->apply([
+                        'product_id' => $lockedProduct->id,
+                        'warehouse_id' => $warehouseId,
+                        'branch_id' => $lockedProduct->branch_id ?: auth()->user()?->branch_id,
+                        'movement_type' => 'inventory_adjustment',
+                        'quantity_delta' => $quantityDelta,
+                        'unit_cost' => $unitCost,
+                        'track_variant_stock' => false,
+                        'notes' => 'Quick product quantity adjustment',
+                    ], $tenantId > 0 ? $tenantId : null);
+                };
+
+                if ($delta > 0) {
+                    $warehouseId = $warehouseStocks->first()?->warehouse_id;
+                    if (!$warehouseId && $tenantId > 0) {
+                        $warehouseQuery = Warehouse::withoutGlobalScopes()->where('tenant_id', $tenantId);
+                        if ($lockedProduct->branch_id) {
+                            $warehouseQuery->where('branch_id', $lockedProduct->branch_id);
+                        }
+                        $warehouseId = $warehouseQuery->orderByDesc('main_branch')->orderBy('id')->value('id');
+                    }
+                    $applyAdjustment($delta, $warehouseId ? (int) $warehouseId : null);
+                } elseif ($delta < 0 && $warehouseStocks->isNotEmpty()) {
+                    $remaining = abs($delta);
+                    foreach ($warehouseStocks->sortByDesc('stock') as $warehouseStock) {
+                        if ($remaining <= 0) break;
+                        $available = max(0, (float) $warehouseStock->stock);
+                        $decrease = min($available, $remaining);
+                        if ($decrease > 0) {
+                            $applyAdjustment(-$decrease, (int) $warehouseStock->warehouse_id);
+                            $remaining = round($remaining - $decrease, 3);
+                        }
+                    }
+                    if ($remaining > 0) {
+                        throw new \RuntimeException('Warehouse stock totals changed while applying this adjustment. Refresh and try again.');
+                    }
+                } else {
+                    $applyAdjustment($delta, null);
+                }
+            }
+
+            $productUpdates = [];
+            if (array_key_exists('price', $data)) $productUpdates['price'] = round((float) $data['price'], 2);
+            if (array_key_exists('cost', $data)) $productUpdates['cost'] = round((float) $data['cost'], 2);
+            if ($productUpdates !== []) {
+                $lockedProduct->update($productUpdates);
+                if (array_key_exists('cost', $data)) {
+                    DB::table('product_warehouse')
+                        ->where('product_id', $lockedProduct->id)
+                        ->update(['cost' => round((float) $data['cost'], 2), 'updated_at' => now()]);
+                }
+            }
+
+            return $lockedProduct->refresh();
+        });
+
+        return response()->json([
+            'result' => 'Success',
+            'message' => 'Product quick update saved.',
+            'data' => [
+                'id' => (int) $updated->id,
+                'stock' => (float) $updated->stock,
+                'price' => (float) $updated->price,
+                'cost' => (float) $updated->cost,
+            ],
+        ]);
     }
 
 
