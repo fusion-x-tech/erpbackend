@@ -9,6 +9,7 @@ use App\Models\PurchaseInvoice;
 use App\Models\Supplier;
 use App\Models\Unit;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class PurchaseInvoiceProductService
@@ -110,8 +111,10 @@ class PurchaseInvoiceProductService
         $candidates = Product::query()->withoutGlobalScope('branch')
             ->with(['units.unit'])
             ->where(function ($query) use ($identityName): void {
-                $query->whereRaw('LOWER(TRIM(name)) = ?', [$identityName])
-                    ->orWhereRaw('LOWER(TRIM(name_ar)) = ?', [$identityName]);
+                $query->whereRaw('LOWER(TRIM(name)) = ?', [$identityName]);
+                if ($this->hasArabicNameColumn()) {
+                    $query->orWhereRaw('LOWER(TRIM(name_ar)) = ?', [$identityName]);
+                }
             })
             ->get();
 
@@ -216,6 +219,12 @@ class PurchaseInvoiceProductService
         $value = preg_replace('/[\x{064B}-\x{065F}\x{0670}\x{0640}]/u', '', $value) ?? $value;
         $value = strtr($value, ['أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ٱ' => 'ا', 'ى' => 'ي']);
         return preg_replace('/[\p{Z}\s\p{P}\p{S}]+/u', '', $value) ?? $value;
+    }
+
+    private function hasArabicNameColumn(): bool
+    {
+        static $hasArabicNameColumn = null;
+        return $hasArabicNameColumn ??= Schema::hasColumn('products', 'name_ar');
     }
 
     private function tenantId(): ?int
