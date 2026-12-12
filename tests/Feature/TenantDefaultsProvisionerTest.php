@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\Tenant;
 use App\Services\TenantDefaultsProvisioner;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 class TenantDefaultsProvisionerTest extends TestCase
@@ -36,6 +37,16 @@ class TenantDefaultsProvisionerTest extends TestCase
             'is_main' => true,
         ]);
         $this->assertDatabaseHas('taxes', ['tenant_id' => $tenantId, 'rate' => '0', 'default' => true]);
+        $this->assertDatabaseHas('categories', ['tenant_id' => $tenantId, 'name' => 'عام', 'parent_id' => null]);
+        $this->assertDatabaseHas('colors', ['tenant_id' => $tenantId, 'code' => 'DEFAULT', 'name' => 'افتراضي']);
+        $this->assertDatabaseHas('sizes', ['tenant_id' => $tenantId, 'code' => 'FREE', 'name' => 'مقاس افتراضي']);
+        $this->assertDatabaseHas('units', ['tenant_id' => $tenantId, 'code' => 'PCS', 'name' => 'قطعة']);
+        $this->assertDatabaseHas('units', ['tenant_id' => $tenantId, 'code' => 'KG', 'name' => 'كيلو جرام']);
+        $this->assertDatabaseHas('units', ['tenant_id' => $tenantId, 'code' => 'BOX', 'name' => 'عبوة']);
+        $this->assertDatabaseHas('customers', ['tenant_id' => $tenantId, 'name' => 'عميل افتراضي', 'is_default' => true]);
+        $this->assertDatabaseHas('suppliers', ['tenant_id' => $tenantId, 'name' => 'مورد افتراضي']);
+        $this->assertDatabaseHas('products', ['tenant_id' => $tenantId, 'sku' => 'DEFAULT', 'stock' => 10]);
+        $this->assertDatabaseHas('product_warehouse', ['tenant_id' => $tenantId, 'stock' => 10]);
     }
 
     public function test_each_tenant_gets_default_branch_warehouse_egp_zero_tax_and_one_million_treasury(): void
@@ -62,6 +73,13 @@ class TenantDefaultsProvisionerTest extends TestCase
         $this->assertSame($first['branch']->id, $again['branch']->id);
         $this->assertSame($first['warehouse']->id, $again['warehouse']->id);
         $this->assertSame($first['treasury']->id, $again['treasury']->id);
+        $this->assertSame($first['product']->id, $again['product']->id);
+        $this->assertDatabaseHas('customers', ['tenant_id' => $firstTenant->id, 'name' => 'عميل افتراضي', 'is_default' => true]);
+        $this->assertDatabaseHas('suppliers', ['tenant_id' => $firstTenant->id, 'name' => 'مورد افتراضي']);
+
+        DB::table('product_warehouse')->where('tenant_id', $firstTenant->id)->update(['stock' => 7]);
+        $provisioner->provision($firstTenant);
+        $this->assertSame(7, (int) DB::table('product_warehouse')->where('tenant_id', $firstTenant->id)->value('stock'));
 
         $second = $provisioner->provision($this->makeTenant('second-workspace'));
         $this->assertNotSame($first['currency']->id, $second['currency']->id);

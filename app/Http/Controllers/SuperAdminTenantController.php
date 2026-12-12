@@ -6,12 +6,6 @@ use App\Models\Admin;
 use App\Models\Employee;
 use App\Models\Tenant;
 use App\Models\TenantModule;
-use App\Models\Category;
-use App\Models\Color;
-use App\Models\Size;
-use App\Models\Unit;
-use App\Models\Product;
-use App\Models\ProductUnit;
 use App\Services\TenantDefaultsProvisioner;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
@@ -385,86 +379,6 @@ private function createDefaultRolesForTenant(Tenant $tenant): array
 
     private function createDefaultTenantData(Tenant $tenant): void
     {
-        $defaults = app(TenantDefaultsProvisioner::class)->provision($tenant);
-        $branch = $defaults['branch'];
-        $warehouse = $defaults['warehouse'];
-
-        $category = Category::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'name' => 'عام'],
-            ['parent_id' => null, 'icon' => null],
-        );
-
-        Color::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'code' => 'DEFAULT'],
-            [
-                'name' => 'افتراضي',
-                'hex_code' => '#FFFFFF',
-            ],
-        );
-
-        Size::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'code' => 'FREE'],
-            [
-                'name' => 'مقاس افتراضي',
-                'description' => 'مقاس افتراضي عام',
-                'sort_order' => 0,
-                'is_active' => true,
-            ],
-        );
-
-        $unit = Unit::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'code' => 'PCS'],
-            [
-                'name' => 'قطعة',
-                'type_unit' => 'count',
-                'position' => 'single',
-            ],
-        );
-
-        $product = Product::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'sku' => 'DEFAULT'],
-            [
-                'name' => 'المنتج الأساسي',
-                'description' => 'منتج افتراضي تم إنشاؤه تلقائيا عند إنشاء نسخة الشركة.',
-                'barcode' => null,
-                'price' => 0,
-                'cost' => 0,
-                'stock' => 0,
-                'reorder_level' => 0,
-                'category_id' => $category->id,
-                'beginning_balance' => false,
-                'active' => true,
-                'product_type' => 'good',
-                'stock_unit' => 'pcs',
-                'base_unit' => 'pcs',
-                'conversion_factor' => 1,
-                'tracking' => 'none',
-                'package_size' => 1,
-                'package_unit' => 'pcs',
-                'package_cost' => 0,
-            ],
-        );
-
-        ProductUnit::withoutGlobalScopes()->firstOrCreate(
-            ['tenant_id' => $tenant->id, 'product_id' => $product->id, 'unit_id' => $unit->id],
-            [
-                'cost_price' => 0,
-                'sell_price' => 0,
-            ],
-        );
-
-        DB::table('product_warehouse')->updateOrInsert(
-            [
-                'tenant_id' => $tenant->id,
-                'product_id' => $product->id,
-                'warehouse_id' => $warehouse->id,
-            ],
-            [
-                'stock' => 0,
-                'cost' => 0,
-                'created_at' => now(),
-                'updated_at' => now(),
-            ],
-        );
+        app(TenantDefaultsProvisioner::class)->provision($tenant);
     }
 }
