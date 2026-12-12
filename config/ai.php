@@ -4,7 +4,8 @@ return [
     'gemini_key' => env('GEMINI_API_KEY'),
     'gemini_model' => env('GEMINI_MODEL', 'gemini-3.7-flash'),
     'supplier_invoice_model' => env('SUPPLIER_INVOICE_MODEL', 'gemini-3.5-flash-lite'),
-    'supplier_invoice_timeout' => (int) env('SUPPLIER_INVOICE_TIMEOUT', 25),
+    'supplier_invoice_timeout' => (int) env('SUPPLIER_INVOICE_TIMEOUT', 90),
+    'supplier_invoice_max_output_tokens' => (int) env('SUPPLIER_INVOICE_MAX_OUTPUT_TOKENS', 8192),
     // Do not silently add fallback models: every extra model can add another
     // provider round-trip. Remove the primary model if it is repeated here.
     'gemini_fallback_models' => array_values(array_filter(
