@@ -25,6 +25,14 @@ class ManufacturingFeatureTest extends TestCase
         $this->assertContains(strtolower($type), ['numeric', 'decimal', 'float']);
     }
 
+    public function test_inventory_stock_supports_fractional_manufacturing_quantities(): void
+    {
+        $schema = DB::getSchemaBuilder();
+        $supportedDecimalTypes = ['decimal', 'numeric', 'float'];
+        $this->assertContains(strtolower($schema->getColumnType('products', 'stock')), $supportedDecimalTypes);
+        $this->assertContains(strtolower($schema->getColumnType('product_warehouse', 'stock')), $supportedDecimalTypes);
+    }
+
     public function test_idempotency_and_stock_movements_are_unique_per_action(): void
     {
         $this->assertTrue(DB::getSchemaBuilder()->hasTable('manufacturing_idempotency_keys'));

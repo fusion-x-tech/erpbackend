@@ -33,6 +33,11 @@ class ManufacturingService
     {
     }
 
+    public function createOrderIdempotently(array $data, string $key): mixed
+    {
+        return $this->idempotent($key, 'create_order', fn () => $this->createOrder($data));
+    }
+
     public function createOrder(array $data): ManufacturingOrder
     {
         return DB::transaction(function () use ($data): ManufacturingOrder {
@@ -55,12 +60,21 @@ class ManufacturingService
                 throw new RuntimeException('Warehouse does not belong to branch.');
             }
 
-            $bom = !empty($data['bom_version_id'])
-                ? BomVersion::findOrFail($data['bom_version_id'])
-                : BomVersion::where('product_id', $product->id)
+            if (!empty($data['bom_version_id'])) {
+                $bom = BomVersion::findOrFail($data['bom_version_id']);
+            } else {
+                $activeBomQuery = BomVersion::where('product_id', $product->id)
                     ->where('status', 'active')
-                    ->latest('id')
-                    ->first();
+                    ->where(fn ($query) => $query->whereNull('effective_from')->orWhereDate('effective_from', '<=', now()->toDateString()))
+                    ->where(fn ($query) => $query->whereNull('effective_to')->orWhereDate('effective_to', '>=', now()->toDateString()));
+                if ($branchId !== null) {
+                    $activeBomQuery->where(fn ($query) => $query->whereNull('branch_id')->orWhere('branch_id', $branchId))
+                        ->orderByRaw('CASE WHEN branch_id = ? THEN 0 ELSE 1 END', [$branchId]);
+                } else {
+                    $activeBomQuery->whereNull('branch_id');
+                }
+                $bom = $activeBomQuery->latest('id')->first();
+            }
 
             if ($bom && (int) $bom->product_id !== (int) $product->id) {
                 throw new RuntimeException('The selected BOM belongs to a different product.');
@@ -139,6 +153,9 @@ class ManufacturingService
             foreach ($data['operations'] ?? [] as $index => $operation) {
                 if (!empty($operation['equipment_id'])) {
                     $equipment = ManufacturingEquipment::findOrFail($operation['equipment_id']);
+                    if ($equipment->status !== 'available') {
+                        throw new RuntimeException('Equipment under maintenance or inactive cannot be assigned to production.');
+                    }
                     if ($equipment->branch_id && (int) $equipment->branch_id !== (int) $branchId) {
                         throw new RuntimeException('The selected equipment belongs to a different branch.');
                     }
@@ -214,6 +231,8 @@ class ManufacturingService
         array $operations = [],
         ?int $productUnitId = null,
         ?int $colorId = null,
+        ?string $plannedAt = null,
+        ?string $notes = null,
     ): ManufacturingOrder
     {
         $tenantId = $this->tenantId ?: (app()->bound('currentTenantId') ? (int) app('currentTenantId') : null);
@@ -270,8 +289,33 @@ class ManufacturingService
             'planned_quantity' => $quantity,
             'product_unit_id' => $productUnitId,
             'color_id' => $colorId,
+            'planned_at' => $plannedAt,
+            'notes' => $notes,
             'operations' => $operations,
         ]);
+    }
+
+    public function createOrderFromInvoiceIdempotently(
+        int $invoiceId,
+        int $invoiceItemId,
+        int $warehouseId,
+        array $operations,
+        ?int $productUnitId,
+        ?int $colorId,
+        ?string $plannedAt,
+        ?string $notes,
+        string $key,
+    ): mixed {
+        return $this->idempotent($key, 'create_order_from_invoice', fn () => $this->createOrderFromInvoice(
+            $invoiceId,
+            $invoiceItemId,
+            $warehouseId,
+            $operations,
+            $productUnitId,
+            $colorId,
+            $plannedAt,
+            $notes,
+        ));
     }
 
     private function bomRequirements(
@@ -290,6 +334,9 @@ class ManufacturingService
         $requirements = [];
 
         foreach ($bom->items as $item) {
+            if ($item->is_optional) {
+                continue;
+            }
             if (!$this->bomItemAppliesToVariant($item, $outputVariant)) {
                 continue;
             }
@@ -699,25 +746,67 @@ class ManufacturingService
                 if ($action === 'start' && $operation->status !== 'pending') {
                     throw new RuntimeException('Only pending operations can be started.');
                 }
+                if ($action === 'start' && $operation->equipment_id) {
+                    $equipment = ManufacturingEquipment::lockForUpdate()->findOrFail($operation->equipment_id);
+                    if ($equipment->status !== 'available') {
+                        throw new RuntimeException('Equipment under maintenance or inactive cannot be started.');
+                    }
+                    if ($equipment->branch_id && (int) $equipment->branch_id !== (int) $order->branch_id) {
+                        throw new RuntimeException('The operation equipment belongs to a different branch.');
+                    }
+                    $equipmentInUse = ManufacturingOperation::query()
+                        ->where('equipment_id', $equipment->id)
+                        ->where('status', 'in_progress')
+                        ->where('id', '!=', $operation->id)
+                        ->exists();
+                    if ($equipmentInUse) {
+                        throw new RuntimeException('This equipment is already running another production operation.');
+                    }
+                }
                 if ($action === 'complete' && $operation->status !== 'in_progress') {
                     throw new RuntimeException('An operation must be started before it can be completed.');
                 }
                 if ($action === 'start') {
                     $operation->update(['status' => 'in_progress']);
                 } elseif ($action === 'complete') {
+                    $actualMinutes = (float) ($data['actual_minutes'] ?? $operation->planned_minutes);
+                    if ($actualMinutes <= 0) {
+                        throw new RuntimeException('Actual operation minutes must be greater than zero before completion.');
+                    }
                     $operation->update([
                         'status' => 'completed',
-                        'actual_minutes' => $data['actual_minutes'] ?? $operation->actual_minutes,
+                        'actual_minutes' => $actualMinutes,
                     ]);
                 } elseif (in_array($action, ['labor', 'machine'], true)) {
                     $minutes = (float) ($data['minutes'] ?? 0);
-                    $cost = (float) ($data['cost'] ?? 0);
+                    if ($operation->status !== 'in_progress') {
+                        throw new RuntimeException('Labor or machine time can only be recorded for an operation in progress.');
+                    }
+                    if ($minutes <= 0) {
+                        throw new RuntimeException('Actual operation minutes must be greater than zero.');
+                    }
+
+                    $cost = 0.0;
+                    $costNotes = 'Labor time recorded; no server-managed labor rate is configured for this operation.';
+                    if ($action === 'machine') {
+                        if (!$operation->equipment_id) {
+                            throw new RuntimeException('Assign equipment to this operation before recording machine time.');
+                        }
+                        $equipment = $operation->equipment()->lockForUpdate()->firstOrFail();
+                        if ($equipment->branch_id && (int) $equipment->branch_id !== (int) $order->branch_id) {
+                            throw new RuntimeException('The operation equipment belongs to a different branch.');
+                        }
+                        $hourlyRate = (float) $equipment->hourly_rate;
+                        $cost = ManufacturingCostCalculator::machineCost($minutes, $hourlyRate);
+                        $costNotes = 'Machine cost calculated from the assigned equipment hourly rate.';
+                    }
                     $operation->logs()->create([
                         'user_id' => $this->userId,
                         'action' => $action,
                         'minutes' => $minutes,
                         'labor_cost' => $action === 'labor' ? $cost : 0,
                         'machine_cost' => $action === 'machine' ? $cost : 0,
+                        'notes' => $costNotes,
                         'idempotency_key' => $key,
                     ]);
                     ManufacturingCostEntry::create([
@@ -727,7 +816,7 @@ class ManufacturingService
                         'quantity' => $minutes / 60,
                         'unit_cost' => $minutes > 0 ? $cost / ($minutes / 60) : 0,
                         'amount' => $cost,
-                        'notes' => ucfirst($action) . ' cost.',
+                        'notes' => $costNotes,
                     ]);
                 }
 
@@ -1039,7 +1128,11 @@ class ManufacturingService
 
     private function totalOrderCost(ManufacturingOrder $order): float
     {
-        return (float) ManufacturingCostEntry::where('manufacturing_order_id', $order->id)->sum('amount');
+        // Scrap cost is disclosed as a separate analytical entry but its material
+        // value is already present in the issue cost; counting both would double it.
+        return (float) ManufacturingCostEntry::where('manufacturing_order_id', $order->id)
+            ->where('cost_type', '!=', 'scrap')
+            ->sum('amount');
     }
 
     private function postCompletionJournal(ManufacturingOrder $order): ?int

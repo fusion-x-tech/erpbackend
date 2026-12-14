@@ -19,6 +19,7 @@ class ManufacturingUnitConverter
         'kg' => ['mass', 1000],
         'ml' => ['volume', 1],
         'cc' => ['volume', 1],
+        'cm3' => ['volume', 1],
         'l' => ['volume', 1000],
         'liter' => ['volume', 1000],
         'litre' => ['volume', 1000],

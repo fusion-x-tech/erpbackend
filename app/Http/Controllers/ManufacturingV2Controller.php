@@ -72,7 +72,11 @@ class ManufacturingV2Controller extends Controller
     }
 
     private function service(): ManufacturingService { return new ManufacturingService(auth()->id(), auth()->user()?->tenant_id); }
-    private function key(Request $r): string { return (string)($r->input('idempotency_key') ?: $r->header('Idempotency-Key')); }
+    private function key(Request $r): string {
+        $key = trim((string) ($r->input('idempotency_key') ?: $r->header('Idempotency-Key')));
+        validator(['idempotency_key' => $key], ['idempotency_key' => 'required|string|max:255'])->validate();
+        return $key;
+    }
     private function branchWarehouse(Request $r): void {
         if (!$r->filled('warehouse_id')) return;
         $warehouse = \DB::table('warehouses')->where('id', $r->warehouse_id)->first();
@@ -161,6 +165,13 @@ class ManufacturingV2Controller extends Controller
             'items.*.output_product_unit_id' => 'nullable|integer',
             'items.*.output_color_id' => 'nullable|integer',
             'items.*.is_optional' => 'nullable|boolean',
+            'items.*.specifications' => 'nullable|array',
+            'items.*.specifications.width' => 'nullable|numeric|gt:0',
+            'items.*.specifications.length' => 'nullable|numeric|gt:0',
+            'items.*.specifications.thickness' => 'nullable|numeric|gt:0',
+            'items.*.specifications.unit' => 'nullable|string|max:16',
+            'items.*.specifications.material_grade' => 'nullable|string|max:100',
+            'items.*.specifications.finish' => 'nullable|string|max:100',
             'items.*.child_bom_version_id' => 'nullable|exists:bom_versions,id',
         ]);
         return \DB::transaction(function () use ($d, $bomVersion) {
@@ -219,7 +230,6 @@ class ManufacturingV2Controller extends Controller
                     ->exists();
                 abort_unless($colorExists, 422, 'BOM variant rules must use a color configured for the selected product size.');
             }
-            unset($item['specifications']);
         }
         unset($item);
         return $items;
@@ -231,9 +241,9 @@ class ManufacturingV2Controller extends Controller
     public function productUpdate(Request $r,Product $product) { $d=$r->validate(['name'=>'sometimes|string','product_type'=>[Rule::in(['good','service','material','semi_finished','finished'])],'stock_unit'=>'nullable|string','base_unit'=>'nullable|string','conversion_factor'=>'nullable|numeric|gt:0','tracking'=>[Rule::in(['none','lot','serial'])],'dimensions'=>'nullable|array']);$product->update($d);return $product->fresh(); }
     public function productIndex(Request $r) { return Product::with(['units.unit','units.colors.color'])->where(function($q){$q->whereIn('product_type',['good','service','material','semi_finished','finished'])->orWhereNull('product_type');})->paginate($r->integer('per_page',250)); }
 
-    public function equipmentIndex() { return ManufacturingEquipment::latest()->paginate(25); }
-    public function equipmentStore(Request $r) { return ManufacturingEquipment::create($r->validate(['code'=>'required|string|unique:manufacturing_equipment,code','name'=>'required|string','branch_id'=>'nullable|exists:branches,id','status'=>'nullable|string','hourly_rate'=>'nullable|numeric|min:0','notes'=>'nullable|string'])); }
-    public function equipmentUpdate(Request $r,ManufacturingEquipment $equipment) { $d=$r->validate(['name'=>'sometimes|string','status'=>'sometimes|string','branch_id'=>'nullable|exists:branches,id','hourly_rate'=>'nullable|numeric|min:0','notes'=>'nullable|string']);$equipment->update($d);return $equipment->fresh(); }
+    public function equipmentIndex(Request $r) { $d=$r->validate(['per_page'=>'nullable|integer|min:1|max:500','branch_id'=>'nullable|integer|exists:branches,id']); $this->authorizeBranch($r); return ManufacturingEquipment::when($d['branch_id']??null,fn($q,$branchId)=>$q->where('branch_id',$branchId))->latest()->paginate($d['per_page']??25); }
+    public function equipmentStore(Request $r) { $d=$r->validate(['code'=>'required|string|max:100|unique:manufacturing_equipment,code','name'=>'required|string|max:255','branch_id'=>'nullable|exists:branches,id','status'=>['nullable',Rule::in(['available','maintenance','inactive'])],'hourly_rate'=>'nullable|numeric|min:0','notes'=>'nullable|string']); $this->authorizeBranch($r); return ManufacturingEquipment::create($d); }
+    public function equipmentUpdate(Request $r,ManufacturingEquipment $equipment) { $d=$r->validate(['name'=>'sometimes|string|max:255','status'=>['sometimes',Rule::in(['available','maintenance','inactive'])],'branch_id'=>'nullable|exists:branches,id','hourly_rate'=>'nullable|numeric|min:0','notes'=>'nullable|string']); $this->authorizeBranch($r); $equipment->update($d); return $equipment->fresh(); }
     public function equipmentDestroy(ManufacturingEquipment $equipment) { $equipment->delete();return response()->noContent(); }
 
     public function orderIndex(Request $r) { return ManufacturingOrder::with(['product','productUnit.unit','color','materials','operations'])->when($r->branch_id,fn($q)=>$q->where('branch_id',$r->branch_id))->latest()->limit(100)->get(); }
@@ -265,7 +275,7 @@ class ManufacturingV2Controller extends Controller
             'notes'=>'nullable|string',
         ])->validate();
         $this->branchWarehouse($r);
-        return response()->json($this->service()->createOrder($d),201);
+        return response()->json($this->service()->createOrderIdempotently($d, $this->key($r)), 201);
     }
     public function orderPreview(Request $r) {
         $d = $r->validate([
@@ -283,19 +293,19 @@ class ManufacturingV2Controller extends Controller
             isset($d['color_id']) ? (int) $d['color_id'] : null,
         )]);
     }
-    public function orderFromInvoice(Request $r, int $invoice) { $d=$r->validate(['invoice_item_id'=>'required|integer','warehouse_id'=>'required|exists:warehouses,id','product_unit_id'=>'nullable|integer','color_id'=>'nullable|integer','operations'=>'nullable|array','operations.*.name'=>'required|string','operations.*.sequence'=>'nullable|integer|min:1','operations.*.equipment_id'=>'nullable|exists:manufacturing_equipment,id','operations.*.planned_minutes'=>'nullable|numeric|min:0']); $r->merge(['warehouse_id'=>$d['warehouse_id']]); $this->branchWarehouse($r); return response()->json($this->service()->createOrderFromInvoice($invoice,$d['invoice_item_id'],$d['warehouse_id'],$d['operations']??[],isset($d['product_unit_id'])?(int)$d['product_unit_id']:null,isset($d['color_id'])?(int)$d['color_id']:null),201); }
+    public function orderFromInvoice(Request $r, int $invoice) { $d=$r->validate(['invoice_item_id'=>'required|integer','warehouse_id'=>'required|exists:warehouses,id','product_unit_id'=>'nullable|integer','color_id'=>'nullable|integer','planned_at'=>'nullable|date','notes'=>'nullable|string','operations'=>'nullable|array','operations.*.name'=>'required|string','operations.*.sequence'=>'nullable|integer|min:1','operations.*.equipment_id'=>'nullable|exists:manufacturing_equipment,id','operations.*.planned_minutes'=>'nullable|numeric|min:0']); $r->merge(['warehouse_id'=>$d['warehouse_id']]); $this->branchWarehouse($r); return response()->json($this->service()->createOrderFromInvoiceIdempotently($invoice,$d['invoice_item_id'],$d['warehouse_id'],$d['operations']??[],isset($d['product_unit_id'])?(int)$d['product_unit_id']:null,isset($d['color_id'])?(int)$d['color_id']:null,$d['planned_at']??null,$d['notes']??null,$this->key($r)),201); }
     public function orderShow(ManufacturingOrder $manufacturingOrder) { return $manufacturingOrder->load(['product','productUnit.unit','color','bomVersion','materials.product','operations','statusHistory','movements','costs','qualityInspections']); }
     public function availability(ManufacturingOrder $o) { return $this->service()->availability($o); }
-    public function start(Request $r,ManufacturingOrder $o) { $key=$r->validate(['idempotency_key'=>'required|string|max:255'])['idempotency_key']; return $this->service()->start($o,$key); }
-    public function pause(Request $r,ManufacturingOrder $o) { $d=$r->validate(['idempotency_key'=>'required|string|max:255','reason'=>'required|string|min:3|max:2000']); return $this->service()->pause($o,$d['reason'],$d['idempotency_key']); }
-    public function resume(Request $r,ManufacturingOrder $o) { $key=$r->validate(['idempotency_key'=>'required|string|max:255'])['idempotency_key']; return $this->service()->resume($o,$key); }
-    public function reserve(Request $r,ManufacturingOrder $o) { $key=$r->validate(['idempotency_key'=>'required|string|max:255'])['idempotency_key']; return $this->service()->reserve($o,$key); }
-    public function issue(Request $r,ManufacturingOrder $o) { $d=$r->validate(['idempotency_key'=>'required|string','items'=>'required|array|min:1','items.*.material_id'=>'required|integer','items.*.quantity'=>'required|numeric|gt:0']);return $this->service()->issue($o,$d['items'],$d['idempotency_key']); }
-    public function returnMaterial(Request $r,ManufacturingOrder $o) { $d=$r->validate(['idempotency_key'=>'required|string','items'=>'required|array','items.*.material_id'=>'required|integer','items.*.quantity'=>'required|numeric|gt:0']);return $this->service()->returnMaterial($o,$d['items'],$d['idempotency_key']); }
-    public function scrap(Request $r,ManufacturingOrder $o) { $d=$r->validate(['idempotency_key'=>'required|string','items'=>'required|array|min:1','items.*.material_id'=>'required|integer','items.*.quantity'=>'required|numeric|gt:0','operation_id'=>'nullable|integer','reason'=>'required|string|min:3|max:500']);return $this->service()->scrap($o,$d['items'],$d['idempotency_key'],$d['operation_id']??null,$d['reason']); }
-    public function operation(Request $r,ManufacturingOrder $o, int $operation) { $d=$r->validate(['idempotency_key'=>'required|string','action'=>['required',Rule::in(['start','complete','labor','machine'])],'actual_minutes'=>'nullable|numeric|min:0','minutes'=>'nullable|numeric|min:0','cost'=>'nullable|numeric|min:0']);return $this->service()->operation($o,$operation,$d['action'],$d,$d['idempotency_key']); }
-    public function quality(Request $r,ManufacturingOrder $o) { $d=$r->validate(['idempotency_key'=>'required|string','result'=>['required',Rule::in(['pass','reject','rework'])],'quantity'=>'nullable|numeric|gt:0','manufacturing_operation_id'=>'nullable|exists:manufacturing_operations,id','reason'=>'nullable|string']);return $this->service()->quality($o,$d,$d['idempotency_key']); }
-    public function receive(Request $r,ManufacturingOrder $o) { $d=$r->validate(['idempotency_key'=>'required|string|max:255','quantity'=>'required|numeric|gt:0']);return $this->service()->receive($o,$d['quantity'],$d['idempotency_key']); }
-    public function cancel(Request $r,ManufacturingOrder $o) { return $this->service()->cancel($o,$r->validate(['idempotency_key'=>'required|string'])['idempotency_key']); }
-    public function close(Request $r,ManufacturingOrder $o) { return $this->service()->close($o,$r->validate(['idempotency_key'=>'required|string'])['idempotency_key']); }
+    public function start(Request $r, ManufacturingOrder $o) { return $this->service()->start($o, $this->key($r)); }
+    public function pause(Request $r, ManufacturingOrder $o) { $d=$r->validate(['reason'=>'required|string|min:3|max:2000']); return $this->service()->pause($o, $d['reason'], $this->key($r)); }
+    public function resume(Request $r, ManufacturingOrder $o) { return $this->service()->resume($o, $this->key($r)); }
+    public function reserve(Request $r, ManufacturingOrder $o) { return $this->service()->reserve($o, $this->key($r)); }
+    public function issue(Request $r, ManufacturingOrder $o) { $d=$r->validate(['items'=>'required|array|min:1','items.*.material_id'=>'required|integer','items.*.quantity'=>'required|numeric|gt:0']); return $this->service()->issue($o, $d['items'], $this->key($r)); }
+    public function returnMaterial(Request $r, ManufacturingOrder $o) { $d=$r->validate(['items'=>'required|array|min:1','items.*.material_id'=>'required|integer','items.*.quantity'=>'required|numeric|gt:0']); return $this->service()->returnMaterial($o, $d['items'], $this->key($r)); }
+    public function scrap(Request $r, ManufacturingOrder $o) { $d=$r->validate(['items'=>'required|array|min:1','items.*.material_id'=>'required|integer','items.*.quantity'=>'required|numeric|gt:0','operation_id'=>'nullable|integer','reason'=>'required|string|min:3|max:500']); return $this->service()->scrap($o, $d['items'], $this->key($r), $d['operation_id']??null, $d['reason']); }
+    public function operation(Request $r, ManufacturingOrder $o, int $operation) { $d=$r->validate(['action'=>['required',Rule::in(['start','complete','labor','machine'])],'actual_minutes'=>'nullable|numeric|gt:0','minutes'=>'required_if:action,labor,machine|numeric|gt:0','cost'=>'prohibited']); return $this->service()->operation($o, $operation, $d['action'], $d, $this->key($r)); }
+    public function quality(Request $r, ManufacturingOrder $o) { $d=$r->validate(['result'=>['required',Rule::in(['pass','reject','rework'])],'quantity'=>'nullable|numeric|gt:0','manufacturing_operation_id'=>'nullable|exists:manufacturing_operations,id','reason'=>'nullable|string']); return $this->service()->quality($o, $d, $this->key($r)); }
+    public function receive(Request $r, ManufacturingOrder $o) { $d=$r->validate(['quantity'=>'required|numeric|gt:0']); return $this->service()->receive($o, $d['quantity'], $this->key($r)); }
+    public function cancel(Request $r, ManufacturingOrder $o) { return $this->service()->cancel($o, $this->key($r)); }
+    public function close(Request $r, ManufacturingOrder $o) { return $this->service()->close($o, $this->key($r)); }
 }
