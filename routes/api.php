@@ -2461,26 +2461,105 @@ Route::middleware([
 ]);
 
 // Manufacturing v2 module: additive API for the revisioned, idempotent production workflows.
-Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:manufacturing'])->prefix('manufacturing/v2')->group(function () {
+
+// Manufacturing V2 module
+Route::middleware([
+    'auth:sanctum',
+    'resolve.tenant',
+    'subscription',
+    'module.enabled:manufacturing',
+])->prefix('manufacturing/v2')->group(function () {
     $c = \App\Http\Controllers\ManufacturingV2Controller::class;
-    Route::get('overview', [$c, 'overview']); Route::get('reports', [$c, 'reports']);
-    Route::get('boms', [$c,'bomIndex']); Route::post('boms', [$c,'bomStore']); Route::get('boms/{bomVersion}', [$c,'bomShow']); Route::put('boms/{bomVersion}', [$c,'bomUpdate']); Route::delete('boms/{bomVersion}', [$c,'bomDestroy']);
-    Route::get('products', [$c,'productIndex']); Route::post('products', [$c,'productStore']); Route::put('products/{product}', [$c,'productUpdate']);
-    Route::get('equipment', [$c,'equipmentIndex']); Route::post('equipment', [$c,'equipmentStore']); Route::put('equipment/{equipment}', [$c,'equipmentUpdate']); Route::delete('equipment/{equipment}', [$c,'equipmentDestroy']);
-    Route::get('orders', [$c,'orderIndex']); Route::post('orders/preview', [$c,'orderPreview']); Route::post('orders', [$c,'orderStore']); Route::get('orders/{manufacturingOrder}', [$c,'orderShow']);
-    Route::post('orders/from-invoice/{invoice}', [$c,'orderFromInvoice']); Route::post('orders/{o}/start', [$c,'start']); Route::post('orders/{o}/pause', [$c,'pause']); Route::post('orders/{o}/resume', [$c,'resume']);
-    Route::get('orders/{o}/availability', [$c,'availability']); Route::post('orders/{o}/reserve', [$c,'reserve']); Route::post('orders/{o}/issue', [$c,'issue']); Route::post('orders/{o}/return', [$c,'returnMaterial']); Route::post('orders/{o}/scrap', [$c,'scrap']);
-    Route::post('orders/{o}/operations/{operation}', [$c,'operation']); Route::post('orders/{o}/quality', [$c,'quality']); Route::post('orders/{o}/receive', [$c,'receive']); Route::post('orders/{o}/cancel', [$c,'cancel']); Route::post('orders/{o}/close', [$c,'close']);
+
+    // Overview and reports
+    Route::get('overview', [$c, 'overview']);
+    Route::get('reports', [$c, 'reports']);
+
+    // BOM
+    Route::get('boms', [$c, 'bomIndex']);
+    Route::post('boms', [$c, 'bomStore']);
+    Route::get('boms/{bomVersion}', [$c, 'bomShow']);
+    Route::put('boms/{bomVersion}', [$c, 'bomUpdate']);
+    Route::delete('boms/{bomVersion}', [$c, 'bomDestroy']);
+    Route::post('boms/{bomVersion}/activate', [$c, 'bomActivate']);
+    Route::post('boms/{bomVersion}/obsolete', [$c, 'bomObsolete']);
+
+    // Products
+    Route::get('products', [$c, 'productIndex']);
+    Route::post('products', [$c, 'productStore']);
+    Route::put('products/{product}', [$c, 'productUpdate']);
+
+    // Equipment
+    Route::get('equipment', [$c, 'equipmentIndex']);
+    Route::post('equipment', [$c, 'equipmentStore']);
+    Route::put('equipment/{equipment}', [$c, 'equipmentUpdate']);
+    Route::delete('equipment/{equipment}', [$c, 'equipmentDestroy']);
+
+    // Manufacturing orders
+    Route::get('orders', [$c, 'orderIndex']);
+    Route::post('orders/preview', [$c, 'orderPreview']);
+    Route::post('orders', [$c, 'orderStore']);
+    Route::post('orders/from-invoice/{invoice}', [$c, 'orderFromInvoice']);
+    Route::get('orders/{manufacturingOrder}', [$c, 'orderShow']);
+
+    Route::get('orders/{o}/availability', [$c, 'availability']);
+    Route::post('orders/{o}/reserve', [$c, 'reserve']);
+    Route::post('orders/{o}/start', [$c, 'start']);
+    Route::post('orders/{o}/pause', [$c, 'pause']);
+    Route::post('orders/{o}/resume', [$c, 'resume']);
+    Route::post('orders/{o}/issue', [$c, 'issue']);
+    Route::post('orders/{o}/return', [$c, 'returnMaterial']);
+    Route::post('orders/{o}/scrap', [$c, 'scrap']);
+
+    // Operations and quality
+    Route::post('orders/{o}/operations/{operation}', [$c, 'operation']);
+    Route::post('orders/{o}/quality', [$c, 'quality']);
+    Route::post('orders/{o}/receive', [$c, 'receive']);
+
+    // Order lifecycle
+    Route::post('orders/{o}/cancel', [$c, 'cancel']);
+    Route::post('orders/{o}/close', [$c, 'close']);
 });
 
-// Independent Recipe & Production Management module. It does not reuse the legacy Manufacturing controllers.
-Route::middleware(['auth:sanctum', 'resolve.tenant'])->prefix('recipe-production')->group(function () {
+// Independent Recipe & Production Management module
+Route::middleware([
+    'auth:sanctum',
+    'resolve.tenant',
+    'subscription',
+])->prefix('recipe-production')->group(function () {
     $c = RecipeProductionController::class;
+
     Route::get('dashboard', [$c, 'dashboard']);
+
+    // Products
     Route::get('products', [$c, 'products']);
-    Route::get('categories', [$c, 'categories']); Route::post('categories', [$c, 'categoryStore']); Route::put('categories/{category}', [$c, 'categoryUpdate']); Route::delete('categories/{category}', [$c, 'categoryDestroy']);
-    Route::get('materials', [$c, 'materials']); Route::post('materials', [$c, 'materialStore']); Route::put('materials/{material}', [$c, 'materialUpdate']); Route::delete('materials/{material}', [$c, 'materialDestroy']);
-    Route::get('recipes', [$c, 'recipes']); Route::post('recipes', [$c, 'recipeStore']); Route::put('recipes/{recipe}', [$c, 'recipeUpdate']); Route::delete('recipes/{recipe}', [$c, 'recipeDestroy']);
-    Route::get('orders', [$c, 'orders']); Route::post('orders', [$c, 'orderStore']); Route::get('orders/{order}', [$c, 'orderShow']); Route::post('orders/{order}/confirm', [$c, 'confirm']);
+
+    // Categories
+    Route::get('categories', [$c, 'categories']);
+    Route::post('categories', [$c, 'categoryStore']);
+    Route::put('categories/{category}', [$c, 'categoryUpdate']);
+    Route::delete('categories/{category}', [$c, 'categoryDestroy']);
+
+    // Materials
+    Route::get('materials', [$c, 'materials']);
+    Route::post('materials', [$c, 'materialStore']);
+    Route::put('materials/{material}', [$c, 'materialUpdate']);
+    Route::delete('materials/{material}', [$c, 'materialDestroy']);
+
+    // Recipes
+    Route::get('recipes', [$c, 'recipes']);
+    Route::post('recipes', [$c, 'recipeStore']);
+    Route::put('recipes/{recipe}', [$c, 'recipeUpdate']);
+    Route::delete('recipes/{recipe}', [$c, 'recipeDestroy']);
+
+    // Production orders
+    Route::get('orders', [$c, 'orders']);
+    Route::post('orders', [$c, 'orderStore']);
+    Route::get('orders/{order}', [$c, 'orderShow']);
+    Route::post('orders/{order}/confirm', [$c, 'confirm']);
+
+    // Reports
     Route::get('reports/costs', [$c, 'report']);
 });
+
+

@@ -2,6 +2,8 @@
 
 namespace App\Manufacturing\Services;
 
+use App\Manufacturing\Exceptions\ManufacturingException;
+use App\Manufacturing\Models\BomItem;
 use App\Manufacturing\Models\BomVersion;
 use App\Manufacturing\Models\ManufacturingEquipment;
 use App\Manufacturing\Models\ManufacturingCostEntry;
@@ -26,6 +28,9 @@ use RuntimeException;
 
 class ManufacturingService
 {
+    private const EPSILON = 0.000001;
+    private const MATERIAL_ADJUSTMENT_STATUSES = ['reserved', 'in_progress', 'paused', 'quality_hold'];
+
     public function __construct(
         private readonly ?int $userId = null,
         private readonly ?int $tenantId = null,
@@ -43,21 +48,21 @@ class ManufacturingService
         return DB::transaction(function () use ($data): ManufacturingOrder {
             $product = Product::findOrFail($data['product_id']);
             if ($product->product_type === 'service') {
-                throw new RuntimeException('A service cannot be produced as a stocked finished good.');
+                throw new ManufacturingException('A service cannot be produced as a stocked finished good.');
             }
             $this->validateOutputVariant($product, $data['product_unit_id'] ?? null, $data['color_id'] ?? null);
 
             $warehouse = DB::table('warehouses')->where('id', $data['warehouse_id'])->first();
             if (!$warehouse) {
-                throw new RuntimeException('Warehouse not found.');
+                throw new ManufacturingException('Warehouse not found.');
             }
             if ($this->tenantId && (int) $warehouse->tenant_id !== $this->tenantId) {
-                throw new RuntimeException('Warehouse is outside the current workspace.');
+                throw new ManufacturingException('Warehouse is outside the current workspace.');
             }
 
             $branchId = $data['branch_id'] ?? $warehouse->branch_id;
             if ($branchId !== null && (int) $branchId !== (int) $warehouse->branch_id) {
-                throw new RuntimeException('Warehouse does not belong to branch.');
+                throw new ManufacturingException('Warehouse does not belong to branch.');
             }
 
             if (!empty($data['bom_version_id'])) {
@@ -77,21 +82,21 @@ class ManufacturingService
             }
 
             if ($bom && (int) $bom->product_id !== (int) $product->id) {
-                throw new RuntimeException('The selected BOM belongs to a different product.');
+                throw new ManufacturingException('The selected BOM belongs to a different product.');
             }
             if ($bom && $bom->branch_id && (int) $bom->branch_id !== (int) $branchId) {
-                throw new RuntimeException('The selected BOM belongs to a different branch.');
+                throw new ManufacturingException('The selected BOM belongs to a different branch.');
             }
             if ($bom && $bom->status !== 'active') {
-                throw new RuntimeException('New production orders require an active BOM revision.');
+                throw new ManufacturingException('New production orders require an active BOM revision.');
             }
             if (!$bom || !$bom->items()->exists()) {
-                throw new RuntimeException('A production order requires an active BOM with material components.');
+                throw new ManufacturingException('A production order requires an active BOM with material components.');
             }
-            $today = now()->toDateString();
-            if ($bom && (($bom->effective_from && $bom->effective_from > $today)
-                || ($bom->effective_to && $bom->effective_to < $today))) {
-                throw new RuntimeException('The selected BOM revision is outside its effective dates.');
+            $on = \Carbon\Carbon::parse($data['planned_at'] ?? now())->toDateString();
+            if ($bom && (($bom->effective_from && \Carbon\Carbon::parse($bom->effective_from)->toDateString() > $on)
+                || ($bom->effective_to && \Carbon\Carbon::parse($bom->effective_to)->toDateString() < $on))) {
+                throw new ManufacturingException('The selected BOM revision is outside its effective dates.');
             }
 
             if (!empty($data['source_invoice_id'])) {
@@ -100,7 +105,7 @@ class ManufacturingService
                     $invoiceQuery->where('tenant_id', $this->tenantId);
                 }
                 if (!$invoiceQuery->exists()) {
-                    throw new RuntimeException('The source invoice is outside the current workspace.');
+                    throw new ManufacturingException('The source invoice is outside the current workspace.');
                 }
 
                 $alreadyLinked = ManufacturingOrder::where('source_invoice_id', $data['source_invoice_id'])
@@ -112,7 +117,7 @@ class ManufacturingService
                     ->whereNotIn('status', ['cancelled'])
                     ->exists();
                 if ($alreadyLinked) {
-                    throw new RuntimeException('A production order already exists for this invoice product.');
+                    throw new ManufacturingException('A production order already exists for this invoice product.');
                 }
             }
 
@@ -143,7 +148,7 @@ class ManufacturingService
                     ['product_unit_id' => $data['product_unit_id'] ?? null, 'color_id' => $data['color_id'] ?? null],
                 );
                 if (!$requirements) {
-                    throw new RuntimeException('The selected BOM has no components for this product variant.');
+                    throw new ManufacturingException('The selected BOM has no components for this product variant.');
                 }
                 foreach ($requirements as $requirement) {
                     $order->materials()->create($requirement);
@@ -154,10 +159,10 @@ class ManufacturingService
                 if (!empty($operation['equipment_id'])) {
                     $equipment = ManufacturingEquipment::findOrFail($operation['equipment_id']);
                     if ($equipment->status !== 'available') {
-                        throw new RuntimeException('Equipment under maintenance or inactive cannot be assigned to production.');
+                        throw new ManufacturingException('Equipment under maintenance or inactive cannot be assigned to production.');
                     }
                     if ($equipment->branch_id && (int) $equipment->branch_id !== (int) $branchId) {
-                        throw new RuntimeException('The selected equipment belongs to a different branch.');
+                        throw new ManufacturingException('The selected equipment belongs to a different branch.');
                     }
                 }
 
@@ -186,7 +191,7 @@ class ManufacturingService
         $this->validateOutputVariant($product, $productUnitId, $colorId);
         $bom = BomVersion::with('items.component', 'items.childBom.items.component')->findOrFail($bomVersionId);
         if ((int) $bom->product_id !== (int) $product->id || $bom->status !== 'active') {
-            throw new RuntimeException('Choose an active BOM belonging to the selected finished product.');
+            throw new ManufacturingException('Choose an active BOM belonging to the selected finished product.');
         }
 
         return $this->bomRequirements(
@@ -326,7 +331,7 @@ class ManufacturingService
     ): array
     {
         if (in_array($bom->id, $visited, true)) {
-            throw new RuntimeException('Circular BOM references are not allowed.');
+            throw new ManufacturingException('Circular BOM references are not allowed.');
         }
 
         $visited[] = $bom->id;
@@ -346,7 +351,7 @@ class ManufacturingService
             $component = $item->component;
 
             if (!$component) {
-                throw new RuntimeException('A BOM component product no longer exists.');
+                throw new ManufacturingException('A BOM component product no longer exists.');
             }
 
             $itemUnit = $item->unit ?: $component->base_unit ?: $component->stock_unit;
@@ -367,7 +372,7 @@ class ManufacturingService
             if ($item->child_bom_version_id) {
                 $childBom = $item->childBom;
                 if (!$childBom || (int) $childBom->product_id !== (int) $component->id) {
-                    throw new RuntimeException('A nested BOM must belong to its component product.');
+                    throw new ManufacturingException('A nested BOM must belong to its component product.');
                 }
                 $requirements = array_merge($requirements, $this->bomRequirements(
                     $childBom,
@@ -422,7 +427,7 @@ class ManufacturingService
             return $order->fresh();
         }
         if (!in_array($status, $allowed[$order->status] ?? [], true)) {
-            throw new RuntimeException("Invalid status transition {$order->status} -> {$status}.");
+            throw new ManufacturingException("Invalid status transition {$order->status} -> {$status}.");
         }
 
         $previousStatus = $order->status;
@@ -445,26 +450,26 @@ class ManufacturingService
         return $order->fresh();
     }
 
-    public function pause(ManufacturingOrder $order, string $reason, string $key): ManufacturingOrder
+    public function pause(ManufacturingOrder $order, string $reason, string $key): mixed
     {
         return $this->idempotent($key, 'pause', function () use ($order, $reason, $key): ManufacturingOrder {
             return DB::transaction(function () use ($order, $reason, $key): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if (!in_array($order->status, ['reserved', 'in_progress'], true)) {
-                    throw new RuntimeException('Only reserved or active orders can be stopped.');
+                    throw new ManufacturingException('Only reserved or active orders can be stopped.');
                 }
                 return $this->transition($order, 'paused', $reason, $key);
             });
         });
     }
 
-    public function resume(ManufacturingOrder $order, string $key): ManufacturingOrder
+    public function resume(ManufacturingOrder $order, string $key): mixed
     {
         return $this->idempotent($key, 'resume', function () use ($order, $key): ManufacturingOrder {
             return DB::transaction(function () use ($order, $key): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if ($order->status !== 'paused') {
-                    throw new RuntimeException('Only a stopped order can be resumed.');
+                    throw new ManufacturingException('Only a stopped order can be resumed.');
                 }
                 $previous = $order->statusHistory()->where('to_status', 'paused')->latest('id')->value('from_status');
                 $resumeStatus = in_array($previous, ['reserved', 'in_progress'], true) ? $previous : 'in_progress';
@@ -512,18 +517,18 @@ class ManufacturingService
         ];
     }
 
-    public function reserve(ManufacturingOrder $order, string $key): ManufacturingOrder
+    public function reserve(ManufacturingOrder $order, string $key): mixed
     {
         return $this->idempotent($key, 'reserve', function () use ($order): ManufacturingOrder {
             return DB::transaction(function () use ($order): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if (!in_array($order->status, ['draft', 'planned', 'in_progress'], true)) {
-                    throw new RuntimeException('Materials can only be reserved for a draft, planned, or active order.');
+                    throw new ManufacturingException('Materials can only be reserved for a draft, planned, or active order.');
                 }
 
                 $order->loadMissing('materials.product');
                 if ($order->materials->filter(fn ($material) => $material->product && $material->product->product_type !== 'service')->isEmpty()) {
-                    throw new RuntimeException('This order has no BOM material components to reserve. Create a new order from an active BOM.');
+                    throw new ManufacturingException('This order has no BOM material components to reserve. Create a new order from an active BOM.');
                 }
                 if ($order->status === 'draft') {
                     $order = $this->transition($order, 'planned', 'Order planned');
@@ -543,7 +548,7 @@ class ManufacturingService
 
                 $availability = $this->availability($order);
                 if (!$availability['available']) {
-                    throw new RuntimeException('Insufficient material availability.');
+                    throw new ManufacturingException('Insufficient material availability.');
                 }
 
                 $reservedTotal = 0.0;
@@ -574,23 +579,26 @@ class ManufacturingService
         });
     }
 
-    public function start(ManufacturingOrder $order, string $key): ManufacturingOrder
+    public function start(ManufacturingOrder $order, string $key): mixed
     {
         return $this->idempotent($key, 'start', function () use ($order): ManufacturingOrder {
             return DB::transaction(function () use ($order): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
+                if ($order->status !== 'reserved') {
+                    throw new ManufacturingException('Reserve the materials before starting production.');
+                }
                 return $this->transition($order, 'in_progress', 'Production started');
             });
         });
     }
 
-    public function issue(ManufacturingOrder $order, array $items, string $key): ManufacturingOrder
+    public function issue(ManufacturingOrder $order, array $items, string $key): mixed
     {
         return $this->idempotent($key, 'issue', function () use ($order, $items, $key): ManufacturingOrder {
             return DB::transaction(function () use ($order, $items, $key): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if (!in_array($order->status, ['reserved', 'in_progress'], true)) {
-                    throw new RuntimeException('Materials can only be issued to a reserved or active order.');
+                    throw new ManufacturingException('Materials can only be issued to a reserved or active order.');
                 }
 
                 foreach ($this->groupItems($items) as $materialId => $quantity) {
@@ -603,8 +611,8 @@ class ManufacturingService
                             + (float) $material->returned_quantity,
                     );
                     $isService = $material->product?->product_type === 'service';
-                    if ($quantity > $remaining || (!$isService && $quantity > (float) $material->reserved_quantity)) {
-                        throw new RuntimeException('Issue quantity exceeds the reserved or required quantity.');
+                    if ($quantity > $remaining + self::EPSILON || (!$isService && $quantity > (float) $material->reserved_quantity + self::EPSILON)) {
+                        throw new ManufacturingException('Issue quantity exceeds the reserved or required quantity.');
                     }
 
                     $product = $material->product;
@@ -646,24 +654,30 @@ class ManufacturingService
         });
     }
 
-    public function returnMaterial(ManufacturingOrder $order, array $items, string $key): ManufacturingOrder
+    public function returnMaterial(ManufacturingOrder $order, array $items, string $key): mixed
     {
         return $this->idempotent($key, 'return', function () use ($order, $items, $key): ManufacturingOrder {
             return DB::transaction(function () use ($order, $items, $key): ManufacturingOrder {
-                if (in_array($order->status, ['cancelled', 'closed'], true)) {
-                    throw new RuntimeException('Materials cannot be returned for a cancelled or closed order.');
+                $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
+                if (!in_array($order->status, self::MATERIAL_ADJUSTMENT_STATUSES, true)) {
+                    throw new ManufacturingException('Materials can only be returned while the order is open.');
                 }
                 foreach ($this->groupItems($items) as $materialId => $quantity) {
                     $material = $order->materials()->lockForUpdate()->findOrFail($materialId);
                     $quantity = (float) $quantity;
                     if ($material->product?->product_type === 'service') {
-                        throw new RuntimeException('Service quantities are not returned to inventory.');
+                        throw new ManufacturingException('Service quantities are not returned to inventory.');
                     }
                     $returnable = (float) $material->issued_quantity
                         - (float) $material->returned_quantity
                         - (float) $material->scrapped_quantity;
-                    if ($quantity > $returnable) {
-                        throw new RuntimeException('Return exceeds issued, unreturned, and unscrapped quantity.');
+                    if ($quantity > $returnable + self::EPSILON) {
+                        throw new ManufacturingException('Return exceeds issued, unreturned, and unscrapped quantity.');
+                    }
+
+                    $netAfterReturn = (float) $material->issued_quantity - (float) $material->returned_quantity - $quantity;
+                    if ($netAfterReturn + self::EPSILON < $this->standardConsumption($order, $material, (float) $order->produced_quantity)) {
+                        throw new ManufacturingException('This return would remove materials already consumed by received goods.');
                     }
 
                     $this->adjustStock($order, $material->product_id, $quantity, (float) $material->unit_cost, 'return', 'Manufacturing material return');
@@ -684,12 +698,13 @@ class ManufacturingService
         });
     }
 
-    public function scrap(ManufacturingOrder $order, array $items, string $key, ?int $operationId = null, ?string $reason = null): ManufacturingOrder
+    public function scrap(ManufacturingOrder $order, array $items, string $key, ?int $operationId = null, ?string $reason = null): mixed
     {
         return $this->idempotent($key, 'scrap', function () use ($order, $items, $key, $operationId, $reason): ManufacturingOrder {
             return DB::transaction(function () use ($order, $items, $key, $operationId, $reason): ManufacturingOrder {
-                if (in_array($order->status, ['cancelled', 'closed'], true)) {
-                    throw new RuntimeException('Materials cannot be scrapped for a cancelled or closed order.');
+                $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
+                if (!in_array($order->status, self::MATERIAL_ADJUSTMENT_STATUSES, true)) {
+                    throw new ManufacturingException('Materials can only be scrapped while the order is open.');
                 }
                 if ($operationId !== null) {
                     $order->operations()->findOrFail($operationId);
@@ -698,13 +713,13 @@ class ManufacturingService
                     $material = $order->materials()->lockForUpdate()->findOrFail($materialId);
                     $quantity = (float) $quantity;
                     if ($material->product?->product_type === 'service') {
-                        throw new RuntimeException('Service quantities cannot be scrapped as inventory.');
+                        throw new ManufacturingException('Service quantities cannot be scrapped as inventory.');
                     }
                     $scrappable = (float) $material->issued_quantity
                         - (float) $material->returned_quantity
                         - (float) $material->scrapped_quantity;
-                    if ($quantity > $scrappable) {
-                        throw new RuntimeException('Scrap exceeds issued, unreturned, and unscrapped quantity.');
+                    if ($quantity > $scrappable + self::EPSILON) {
+                        throw new ManufacturingException('Scrap exceeds issued, unreturned, and unscrapped quantity.');
                     }
 
                     $material->increment('scrapped_quantity', $quantity);
@@ -726,13 +741,13 @@ class ManufacturingService
         });
     }
 
-    public function operation(ManufacturingOrder $order, int $operationId, string $action, array $data, string $key): ManufacturingOrder
+    public function operation(ManufacturingOrder $order, int $operationId, string $action, array $data, string $key): mixed
     {
         return $this->idempotent($key, $action, function () use ($order, $operationId, $action, $data, $key): ManufacturingOrder {
             return DB::transaction(function () use ($order, $operationId, $action, $data, $key): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if (!in_array($order->status, ['reserved', 'in_progress'], true)) {
-                    throw new RuntimeException('Operations can only be recorded on a reserved or active order.');
+                    throw new ManufacturingException('Operations can only be recorded on a reserved or active order.');
                 }
                 $operation = $order->operations()->lockForUpdate()->findOrFail($operationId);
                 $hasIncompletePrevious = $order->operations()
@@ -741,18 +756,18 @@ class ManufacturingService
                     ->exists();
 
                 if (in_array($action, ['start', 'complete'], true) && $hasIncompletePrevious) {
-                    throw new RuntimeException('Operations must be completed in sequence.');
+                    throw new ManufacturingException('Operations must be completed in sequence.');
                 }
                 if ($action === 'start' && $operation->status !== 'pending') {
-                    throw new RuntimeException('Only pending operations can be started.');
+                    throw new ManufacturingException('Only pending operations can be started.');
                 }
                 if ($action === 'start' && $operation->equipment_id) {
                     $equipment = ManufacturingEquipment::lockForUpdate()->findOrFail($operation->equipment_id);
                     if ($equipment->status !== 'available') {
-                        throw new RuntimeException('Equipment under maintenance or inactive cannot be started.');
+                        throw new ManufacturingException('Equipment under maintenance or inactive cannot be started.');
                     }
                     if ($equipment->branch_id && (int) $equipment->branch_id !== (int) $order->branch_id) {
-                        throw new RuntimeException('The operation equipment belongs to a different branch.');
+                        throw new ManufacturingException('The operation equipment belongs to a different branch.');
                     }
                     $equipmentInUse = ManufacturingOperation::query()
                         ->where('equipment_id', $equipment->id)
@@ -760,48 +775,62 @@ class ManufacturingService
                         ->where('id', '!=', $operation->id)
                         ->exists();
                     if ($equipmentInUse) {
-                        throw new RuntimeException('This equipment is already running another production operation.');
+                        throw new ManufacturingException('This equipment is already running another production operation.');
                     }
                 }
                 if ($action === 'complete' && $operation->status !== 'in_progress') {
-                    throw new RuntimeException('An operation must be started before it can be completed.');
+                    throw new ManufacturingException('An operation must be started before it can be completed.');
                 }
                 if ($action === 'start') {
                     $operation->update(['status' => 'in_progress']);
                 } elseif ($action === 'complete') {
                     $actualMinutes = (float) ($data['actual_minutes'] ?? $operation->planned_minutes);
                     if ($actualMinutes <= 0) {
-                        throw new RuntimeException('Actual operation minutes must be greater than zero before completion.');
+                        throw new ManufacturingException('Actual operation minutes must be greater than zero before completion.');
                     }
                     $operation->update([
                         'status' => 'completed',
                         'actual_minutes' => $actualMinutes,
                     ]);
+                    // If no machine time was logged separately, charge the actual minutes once.
+                    if ($operation->equipment_id && !$operation->logs()->where('action', 'machine')->exists()) {
+                        $equipment = $operation->equipment()->firstOrFail();
+                        $cost = ManufacturingCostCalculator::machineCost($actualMinutes, (float) $equipment->hourly_rate);
+                        ManufacturingCostEntry::create([
+                            'manufacturing_order_id' => $order->id,
+                            'manufacturing_operation_id' => $operation->id,
+                            'cost_type' => 'machine',
+                            'quantity' => $actualMinutes / 60,
+                            'unit_cost' => (float) $equipment->hourly_rate,
+                            'amount' => $cost,
+                            'notes' => 'Machine cost calculated on operation completion.',
+                        ]);
+                    }
                 } elseif (in_array($action, ['labor', 'machine'], true)) {
                     $minutes = (float) ($data['minutes'] ?? 0);
                     if ($operation->status !== 'in_progress') {
-                        throw new RuntimeException('Labor or machine time can only be recorded for an operation in progress.');
+                        throw new ManufacturingException('Labor or machine time can only be recorded for an operation in progress.');
                     }
                     if ($minutes <= 0) {
-                        throw new RuntimeException('Actual operation minutes must be greater than zero.');
+                        throw new ManufacturingException('Actual operation minutes must be greater than zero.');
                     }
 
                     $cost = 0.0;
                     $costNotes = 'Labor time recorded; no server-managed labor rate is configured for this operation.';
                     if ($action === 'machine') {
                         if (!$operation->equipment_id) {
-                            throw new RuntimeException('Assign equipment to this operation before recording machine time.');
+                            throw new ManufacturingException('Assign equipment to this operation before recording machine time.');
                         }
                         $equipment = $operation->equipment()->lockForUpdate()->firstOrFail();
                         if ($equipment->branch_id && (int) $equipment->branch_id !== (int) $order->branch_id) {
-                            throw new RuntimeException('The operation equipment belongs to a different branch.');
+                            throw new ManufacturingException('The operation equipment belongs to a different branch.');
                         }
                         $hourlyRate = (float) $equipment->hourly_rate;
                         $cost = ManufacturingCostCalculator::machineCost($minutes, $hourlyRate);
                         $costNotes = 'Machine cost calculated from the assigned equipment hourly rate.';
                     }
                     $operation->logs()->create([
-                        'user_id' => $this->userId,
+                        'user_id' => $this->persistedUserId(),
                         'action' => $action,
                         'minutes' => $minutes,
                         'labor_cost' => $action === 'labor' ? $cost : 0,
@@ -829,25 +858,28 @@ class ManufacturingService
         });
     }
 
-    public function quality(ManufacturingOrder $order, array $data, string $key): ManufacturingOrder
+    public function quality(ManufacturingOrder $order, array $data, string $key): mixed
     {
         return $this->idempotent($key, 'quality', function () use ($order, $data): ManufacturingOrder {
             return DB::transaction(function () use ($order, $data): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if (!in_array($order->status, ['in_progress', 'quality_hold'], true)) {
-                    throw new RuntimeException('Quality inspections require an active production order.');
+                    throw new ManufacturingException('Quality inspections require an active production order.');
                 }
                 $remainingQuantity = max(0, (float) $order->planned_quantity - (float) $order->produced_quantity);
+                if ($data['result'] === 'pass') {
+                    $remainingQuantity = max(0, (float) $order->planned_quantity - $this->passedQuantity($order));
+                }
                 $inspectionQuantity = (float) ($data['quantity'] ?? $remainingQuantity);
-                if ($inspectionQuantity <= 0 || $inspectionQuantity > $remainingQuantity) {
-                    throw new RuntimeException('Inspected quantity cannot exceed the remaining planned production quantity (' . $remainingQuantity . ').');
+                if ($inspectionQuantity <= 0 || $inspectionQuantity > $remainingQuantity + self::EPSILON) {
+                    throw new ManufacturingException('Inspected quantity cannot exceed the remaining planned production quantity (' . $remainingQuantity . ').');
                 }
 
                 if (!empty($data['manufacturing_operation_id'])) {
                     $inspectionOperation = $order->operations()->findOrFail($data['manufacturing_operation_id']);
-                    if (!in_array($inspectionOperation->status, ['in_progress', 'completed'], true)) throw new RuntimeException('Quality inspection requires an active or completed operation.');
+                    if (!in_array($inspectionOperation->status, ['in_progress', 'completed'], true)) throw new ManufacturingException('Quality inspection requires an active or completed operation.');
                 } elseif ($order->operations()->whereNotIn('status', ['completed', 'skipped'])->exists()) {
-                    throw new RuntimeException('Complete all operations or select the stage being inspected.');
+                    throw new ManufacturingException('Complete all operations or select the stage being inspected.');
                 }
 
                 QualityInspection::create([
@@ -874,31 +906,37 @@ class ManufacturingService
         });
     }
 
-    public function receive(ManufacturingOrder $order, float $quantity, string $key): ManufacturingOrder
+    public function receive(ManufacturingOrder $order, float $quantity, string $key): mixed
     {
         return $this->idempotent($key, 'receive', function () use ($order, $quantity, $key): ManufacturingOrder {
             return DB::transaction(function () use ($order, $quantity, $key): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if ($order->status !== 'in_progress') {
-                    throw new RuntimeException('Finished goods can only be received from an active order.');
+                    throw new ManufacturingException('Finished goods can only be received from an active order.');
                 }
-                if ((float) $quantity <= 0
-                    || (float) $order->produced_quantity + $quantity > (float) $order->planned_quantity) {
-                    throw new RuntimeException('Receipt quantity exceeds the outstanding production quantity.');
+                if ($quantity <= 0
+                    || (float) $order->produced_quantity + $quantity > (float) $order->planned_quantity + self::EPSILON) {
+                    throw new ManufacturingException('Receipt quantity exceeds the outstanding production quantity.');
                 }
                 if ($order->operations()->whereNotIn('status', ['completed', 'skipped'])->exists()) {
-                    throw new RuntimeException('All production operations must be completed before receipt.');
+                    throw new ManufacturingException('All production operations must be completed before receipt.');
                 }
 
                 $lastInspection = $order->qualityInspections()->latest('id')->first();
                 if (!$lastInspection || $lastInspection->result !== 'pass') {
-                    throw new RuntimeException('A passing quality inspection is required before finished-goods receipt.');
+                    throw new ManufacturingException('A passing quality inspection is required before finished-goods receipt.');
                 }
-                if ((float) $lastInspection->quantity > (float) $order->planned_quantity) {
-                    throw new RuntimeException('The latest inspection exceeds the order plan. Record a new inspection for the remaining quantity before receipt.');
+                $accepted = max(0, $this->passedQuantity($order) - (float) $order->produced_quantity);
+                if ($quantity > $accepted + self::EPSILON) {
+                    throw new ManufacturingException('Receipt quantity exceeds the accepted and not yet received quantity (' . $accepted . ').');
                 }
-                if ((float) $quantity > (float) $lastInspection->quantity) {
-                    throw new RuntimeException('Receipt quantity exceeds the last accepted inspection batch quantity.');
+
+                $totalAfterReceipt = (float) $order->produced_quantity + $quantity;
+                foreach ($order->materials()->with('product')->get() as $material) {
+                    $net = (float) $material->issued_quantity - (float) $material->returned_quantity;
+                    if ($net + self::EPSILON < $this->standardConsumption($order, $material, $totalAfterReceipt)) {
+                        throw new ManufacturingException('Issue the required materials before receiving: ' . ($material->product?->name ?? $material->product_id));
+                    }
                 }
 
                 $unitCost = $this->totalOrderCost($order) / max((float) $order->planned_quantity, 0.000001);
@@ -927,16 +965,16 @@ class ManufacturingService
         });
     }
 
-    public function cancel(ManufacturingOrder $order, string $key): ManufacturingOrder
+    public function cancel(ManufacturingOrder $order, string $key): mixed
     {
         return $this->idempotent($key, 'cancel', function () use ($order, $key): ManufacturingOrder {
             return DB::transaction(function () use ($order, $key): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if ((float) $order->produced_quantity > 0) {
-                    throw new RuntimeException('An order with received finished goods must be reversed through a return document, not cancelled.');
+                    throw new ManufacturingException('An order with received finished goods must be reversed through a return document, not cancelled.');
                 }
                 if (!in_array($order->status, ['draft', 'planned', 'reserved', 'in_progress', 'quality_hold', 'paused'], true)) {
-                    throw new RuntimeException('This order cannot be cancelled.');
+                    throw new ManufacturingException('This order cannot be cancelled.');
                 }
 
                 foreach ($order->materials as $material) {
@@ -969,30 +1007,44 @@ class ManufacturingService
                 }
 
                 $order->update(['reserved_quantity' => 0]);
+                // Release any machine held by a running operation.
+                $order->operations()->where('status', 'in_progress')->update(['status' => 'pending']);
                 return $this->transition($order->fresh(), 'cancelled', 'Order cancelled and outstanding materials reversed', $key);
             });
         });
     }
 
-    public function close(ManufacturingOrder $order, string $key): ManufacturingOrder
+    public function close(ManufacturingOrder $order, string $key): mixed
     {
         return $this->idempotent($key, 'close', function () use ($order): ManufacturingOrder {
             return DB::transaction(function () use ($order): ManufacturingOrder {
                 $order = ManufacturingOrder::lockForUpdate()->findOrFail($order->id);
                 if ($order->status !== 'completed') {
-                    throw new RuntimeException('Only completed orders can be closed.');
+                    throw new ManufacturingException('Only completed orders can be closed.');
                 }
-                if ((float) $order->reserved_quantity > 0
-                    || $order->materials()->where('reserved_quantity', '>', 0)->exists()) {
-                    throw new RuntimeException('Release or issue all reserved materials before closing.');
-                }
-                if ($order->materials()->whereRaw('issued_quantity < required_quantity')->exists()) {
-                    throw new RuntimeException('Material balances are not reconciled; return unused quantities before closing.');
-                }
+                // Receipt already proved consumption; release any unissued reservation.
+                $order->materials()->where('reserved_quantity', '>', 0)->update(['reserved_quantity' => 0]);
+                $order->update(['reserved_quantity' => 0]);
 
                 return $this->transition($order, 'closed', 'Production and cost balances reconciled', $key);
             });
         });
+    }
+
+    private function passedQuantity(ManufacturingOrder $order): float
+    {
+        return (float) $order->qualityInspections()->where('result', 'pass')->sum('quantity');
+    }
+
+    /** Material needed for a produced quantity, excluding the planned scrap allowance. */
+    private function standardConsumption(ManufacturingOrder $order, ManufacturingOrderMaterial $material, float $produced): float
+    {
+        $scrap = $material->bom_item_id
+            ? (float) (BomItem::whereKey($material->bom_item_id)->value('scrap_percent') ?? 0)
+            : 0.0;
+
+        return (float) $material->required_quantity / (1 + $scrap / 100)
+            * min(1, $produced / max((float) $order->planned_quantity, 0.000001));
     }
 
     private function reservedByOtherOrders(ManufacturingOrder $order, int $productId): float
@@ -1029,7 +1081,7 @@ class ManufacturingService
         $before = (float) ($warehouseRow->stock ?? 0);
         $after = $before + $delta;
         if ($after < -0.000001) {
-            throw new RuntimeException('Negative stock is not allowed.');
+            throw new ManufacturingException('Negative stock is not allowed.');
         }
 
         if ($warehouseRow) {
@@ -1050,7 +1102,7 @@ class ManufacturingService
                 'updated_at' => now(),
             ]);
         } else {
-            throw new RuntimeException('No warehouse stock row exists for this product.');
+            throw new ManufacturingException('No warehouse stock row exists for this product.');
         }
 
         $totalStock = (float) DB::table('product_warehouse')->where('product_id', $productId)->sum('stock');
@@ -1179,7 +1231,7 @@ class ManufacturingService
     private function idempotent(string $key, string $action, callable $callback): mixed
     {
         if ($key === '') {
-            throw new RuntimeException('idempotency_key is required.');
+            throw new ManufacturingException('idempotency_key is required.');
         }
 
         return DB::transaction(function () use ($key, $action, $callback): mixed {
@@ -1205,7 +1257,7 @@ class ManufacturingService
                 ->first();
 
             if (!$record) {
-                throw new RuntimeException('Unable to reserve the idempotency key.');
+                throw new ManufacturingException('Unable to reserve the idempotency key.');
             }
             if ($record->response !== null) {
                 return json_decode($record->response, true, flags: JSON_THROW_ON_ERROR);
