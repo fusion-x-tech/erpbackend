@@ -551,10 +551,6 @@ Route::middleware(['auth:sanctum', 'resolve.tenant'])->get('/sales-representativ
 |--------------------------------------------------------------------------
 | Media
 |--------------------------------------------------------------------------
-|
-| Media is kept public here because the existing application exposes
-| public media endpoints.
-|
 */
 
 Route::group(['middleware' => ['api']], static function () {
@@ -899,9 +895,10 @@ Route::middleware([
         ProductController::class,
         'toggle'
     ]);
-Route::get('/products/purchasable', [ProductController::class, 'purchasable'])
-    ->name('products.purchasable');
-    
+
+    Route::get('/products/purchasable', [ProductController::class, 'purchasable'])
+        ->name('products.purchasable');
+
     Route::delete('product/force-delete', [
         ProductController::class,
         'forceDelete'
@@ -933,27 +930,28 @@ Route::get('/products/purchasable', [ProductController::class, 'purchasable'])
         ProductController::class,
         'addStock'
     ]);
-     Route::post('/products/update-stock', [
+
+    Route::post('/products/update-stock', [
         ProductController::class,
         'updateStock'
     ]);
+
     Route::delete('/products/opening-balance/{product}', [
         ProductController::class,
         'deleteOpeningBalance'
     ]);
+
     Route::post('/products/stock-details', [
-    ProductController::class,
-    'stockDetails'
-]);
+        ProductController::class,
+        'stockDetails'
+    ]);
 
+    Route::post('/products/warehouses', [
+        ProductController::class,
+        'productWarehouses'
+    ]);
 
-Route::post('/products/warehouses', [
-    ProductController::class,
-    'productWarehouses'
-]);
-
-
-  Route::post('/warehouse/index', [WarehouseController::class, 'index']);
+    Route::post('/warehouse/index', [WarehouseController::class, 'index']);
 });
 
 
@@ -1014,53 +1012,53 @@ Route::middleware([
 ])->group(function () {
     Route::middleware('branch.scope')->group(function () {
 
-    Route::post('/customer/index', [
-        CustomerController::class,
-        'index'
-    ]);
+        Route::post('/customer/index', [
+            CustomerController::class,
+            'index'
+        ]);
 
-    Route::get('/customer/{customer}/statement', [
-        CustomerController::class,
-        'statement'
-    ]);
+        Route::get('/customer/{customer}/statement', [
+            CustomerController::class,
+            'statement'
+        ]);
 
-    Route::post('/customer/{customer}/statement', [
-        CustomerController::class,
-        'statement'
-    ]);
+        Route::post('/customer/{customer}/statement', [
+            CustomerController::class,
+            'statement'
+        ]);
 
-    Route::match(
-        ['get', 'post'],
-        '/product/{product}/ledger',
-        [ProductLedgerController::class, 'show']
-    );
+        Route::match(
+            ['get', 'post'],
+            '/product/{product}/ledger',
+            [ProductLedgerController::class, 'show']
+        );
 
-    Route::post('customer/restore', [
-        CustomerController::class,
-        'restore'
-    ]);
+        Route::post('customer/restore', [
+            CustomerController::class,
+            'restore'
+        ]);
 
-    Route::delete('customer/delete', [
-        CustomerController::class,
-        'destroy'
-    ]);
+        Route::delete('customer/delete', [
+            CustomerController::class,
+            'destroy'
+        ]);
 
-    Route::put('/customer/{id}/{column}', [
-        CustomerController::class,
-        'toggle'
-    ]);
+        Route::put('/customer/{id}/{column}', [
+            CustomerController::class,
+            'toggle'
+        ]);
 
-    Route::delete('customer/force-delete', [
-        CustomerController::class,
-        'forceDelete'
-    ]);
+        Route::delete('customer/force-delete', [
+            CustomerController::class,
+            'forceDelete'
+        ]);
 
-    Route::apiResource('customer', CustomerController::class);
+        Route::apiResource('customer', CustomerController::class);
 
-    Route::post('/customers/import', [
-        CustomerController::class,
-        'importCustomers'
-    ]);
+        Route::post('/customers/import', [
+            CustomerController::class,
+            'importCustomers'
+        ]);
     });
 });
 
@@ -1243,7 +1241,6 @@ Route::middleware([
             'sendToCustomer'
         ])->middleware('permission:crm.send_email');
 
-        // Backward-compatible alias used by older CRM email composer builds.
         Route::post('/email/customers/{customer}/send', [
             EmailController::class,
             'sendToCustomer'
@@ -1254,7 +1251,7 @@ Route::middleware([
 
 /*
 |--------------------------------------------------------------------------
-| Manufacturing
+| Manufacturing (legacy V1)
 |--------------------------------------------------------------------------
 */
 
@@ -1452,54 +1449,54 @@ Route::middleware([
 ])->group(function () {
     Route::middleware('branch.scope')->group(function () {
 
-    Route::get('/invoice-transfer-requests', [InvoiceTransferRequestController::class, 'index']);
-    Route::post('/invoice-transfer-requests', [InvoiceTransferRequestController::class, 'store']);
-    Route::post('/invoice-transfer-requests/{transfer}/approve', [InvoiceTransferRequestController::class, 'approve']);
-    Route::post('/invoice-transfer-requests/{transfer}/reject', [InvoiceTransferRequestController::class, 'reject']);
+        Route::get('/invoice-transfer-requests', [InvoiceTransferRequestController::class, 'index']);
+        Route::post('/invoice-transfer-requests', [InvoiceTransferRequestController::class, 'store']);
+        Route::post('/invoice-transfer-requests/{transfer}/approve', [InvoiceTransferRequestController::class, 'approve']);
+        Route::post('/invoice-transfer-requests/{transfer}/reject', [InvoiceTransferRequestController::class, 'reject']);
 
-    Route::post('/invoices/cashier-access', [InvoiceController::class, 'cashierAccess']);
-    Route::post('/invoices/sales-rep-access', [InvoiceController::class, 'salesRepAccess']);
+        Route::post('/invoices/cashier-access', [InvoiceController::class, 'cashierAccess']);
+        Route::post('/invoices/sales-rep-access', [InvoiceController::class, 'salesRepAccess']);
 
-    Route::post('/invoice/store', [
-        InvoiceController::class,
-        'store'
-    ]);
-    Route::post('/invoices/{invoice}/complimentary', [InvoiceController::class, 'makeComplimentary']);
+        Route::post('/invoice/store', [
+            InvoiceController::class,
+            'store'
+        ]);
+        Route::post('/invoices/{invoice}/complimentary', [InvoiceController::class, 'makeComplimentary']);
 
-    Route::post('/invoice-return/store', [
-        ReturnInvoiceController::class,
-        'storeReturn'
-    ]);
+        Route::post('/invoice-return/store', [
+            ReturnInvoiceController::class,
+            'storeReturn'
+        ]);
 
-    Route::post('/invoice-return/direct/store', [
-        SalesInvoiceReturnController::class,
-        'storeDirectReturn'
-    ]);
+        Route::post('/invoice-return/direct/store', [
+            SalesInvoiceReturnController::class,
+            'storeDirectReturn'
+        ]);
 
-    Route::get('/invoices/search', [
-        InvoiceController::class,
-        'searchByInvoiceNumber'
-    ]);
+        Route::get('/invoices/search', [
+            InvoiceController::class,
+            'searchByInvoiceNumber'
+        ]);
 
-    Route::get('/invoices/{id}', [
-        InvoiceController::class,
-        'show'
-    ]);
+        Route::get('/invoices/{id}', [
+            InvoiceController::class,
+            'show'
+        ]);
 
-    Route::post('/invoices/index', [
-        InvoiceController::class,
-        'invoiceIndex'
-    ]);
+        Route::post('/invoices/index', [
+            InvoiceController::class,
+            'invoiceIndex'
+        ]);
 
-    Route::post('/return-invoices/index', [
-        ReturnInvoiceController::class,
-        'invoiceReturnIndex'
-    ]);
+        Route::post('/return-invoices/index', [
+            ReturnInvoiceController::class,
+            'invoiceReturnIndex'
+        ]);
 
-    Route::get('products/search', [
-        ProductController::class,
-        'searchByProductName'
-    ]);
+        Route::get('products/search', [
+            ProductController::class,
+            'searchByProductName'
+        ]);
     });
 });
 
@@ -1552,26 +1549,33 @@ Route::middleware([
     Route::apiResource('employee', EmployeeController::class);
 });
 
-    /* Automotive Service — phase one */
-    Route::middleware(['auth:sanctum', 'resolve.tenant'])->group(function () {
-        Route::get('/automotive/vehicles', [AutomotiveController::class, 'vehicles']);
-        Route::post('/automotive/vehicles', [AutomotiveController::class, 'storeVehicle']);
-        Route::get('/automotive/vehicles/{vehicle}', [AutomotiveController::class, 'showVehicle']);
-        Route::patch('/automotive/vehicles/{vehicle}', [AutomotiveController::class, 'updateVehicle']);
-        Route::get('/automotive/services', [AutomotiveController::class, 'services']);
-        Route::post('/automotive/services', [AutomotiveController::class, 'storeService']);
-        Route::patch('/automotive/services/{service}', [AutomotiveController::class, 'updateService']);
-        Route::get('/automotive/service-orders', [AutomotiveController::class, 'orders']);
-        Route::post('/automotive/service-orders', [AutomotiveController::class, 'storeOrder']);
-        Route::get('/automotive/service-orders/{order}', [AutomotiveController::class, 'showOrder']);
-        Route::patch('/automotive/service-orders/{order}/status', [AutomotiveController::class, 'updateOrderStatus']);
-        Route::patch('/automotive/service-orders/{order}/items/{item}/status', [AutomotiveController::class, 'updateItemStatus']);
-        Route::put('/automotive/service-orders/{order}/technicians', [AutomotiveController::class, 'assignTechnicians']);
-        Route::get('/automotive/reports/profitability', [AutomotiveController::class, 'profitabilityReport']);
-        Route::get('/automotive/reports/technician-performance', [AutomotiveController::class, 'technicianPerformanceReport']);
-   Route::post('/automotive/services/{service}/stock', [AutomotiveController::class, 'adjustStock']);
-Route::get('/automotive/stock-movements', [AutomotiveController::class, 'stockMovements']);
-        });
+
+/*
+|--------------------------------------------------------------------------
+| Automotive Service
+|--------------------------------------------------------------------------
+*/
+
+Route::middleware(['auth:sanctum', 'resolve.tenant'])->group(function () {
+    Route::get('/automotive/vehicles', [AutomotiveController::class, 'vehicles']);
+    Route::post('/automotive/vehicles', [AutomotiveController::class, 'storeVehicle']);
+    Route::get('/automotive/vehicles/{vehicle}', [AutomotiveController::class, 'showVehicle']);
+    Route::patch('/automotive/vehicles/{vehicle}', [AutomotiveController::class, 'updateVehicle']);
+    Route::get('/automotive/services', [AutomotiveController::class, 'services']);
+    Route::post('/automotive/services', [AutomotiveController::class, 'storeService']);
+    Route::patch('/automotive/services/{service}', [AutomotiveController::class, 'updateService']);
+    Route::get('/automotive/service-orders', [AutomotiveController::class, 'orders']);
+    Route::post('/automotive/service-orders', [AutomotiveController::class, 'storeOrder']);
+    Route::get('/automotive/service-orders/{order}', [AutomotiveController::class, 'showOrder']);
+    Route::patch('/automotive/service-orders/{order}/status', [AutomotiveController::class, 'updateOrderStatus']);
+    Route::patch('/automotive/service-orders/{order}/items/{item}/status', [AutomotiveController::class, 'updateItemStatus']);
+    Route::put('/automotive/service-orders/{order}/technicians', [AutomotiveController::class, 'assignTechnicians']);
+    Route::get('/automotive/reports/profitability', [AutomotiveController::class, 'profitabilityReport']);
+    Route::get('/automotive/reports/technician-performance', [AutomotiveController::class, 'technicianPerformanceReport']);
+    Route::post('/automotive/services/{service}/stock', [AutomotiveController::class, 'adjustStock']);
+    Route::get('/automotive/stock-movements', [AutomotiveController::class, 'stockMovements']);
+});
+
 
 /*
 |--------------------------------------------------------------------------
@@ -1664,6 +1668,7 @@ Route::middleware([
 
 Route::middleware(['resolve.tenant', 'throttle:10,1'])
     ->post('/biometric/agents/pair', [BiometricAgentController::class, 'pair']);
+
 
 /*
 |--------------------------------------------------------------------------
@@ -1864,50 +1869,50 @@ Route::middleware([
 ])->group(function () {
     Route::middleware('branch.scope')->group(function () {
 
-    Route::post('/sales-invoice/store', [
-        SalesInvoiceController::class,
-        'store'
-    ]);
+        Route::post('/sales-invoice/store', [
+            SalesInvoiceController::class,
+            'store'
+        ]);
 
-    Route::post('/sales-invoices/index', [
-        SalesInvoiceController::class,
-        'invoiceIndex'
-    ]);
+        Route::post('/sales-invoices/index', [
+            SalesInvoiceController::class,
+            'invoiceIndex'
+        ]);
 
-    Route::get('/sales-invoices/{id}', [
-        SalesInvoiceController::class,
-        'show'
-    ]);
+        Route::get('/sales-invoices/{id}', [
+            SalesInvoiceController::class,
+            'show'
+        ]);
 
-    Route::post('/sales-invoices/{id}/cancel', [
-        SalesInvoiceController::class,
-        'cancel'
-    ]);
+        Route::post('/sales-invoices/{id}/cancel', [
+            SalesInvoiceController::class,
+            'cancel'
+        ]);
 
-    Route::post('/sales-invoices/{id}/pay', [
-        SalesInvoiceController::class,
-        'collectPayment'
-    ]);
+        Route::post('/sales-invoices/{id}/pay', [
+            SalesInvoiceController::class,
+            'collectPayment'
+        ]);
 
-    Route::post('/sales-invoice-return/store', [
-        SalesInvoiceReturnController::class,
-        'storeReturn'
-    ]);
+        Route::post('/sales-invoice-return/store', [
+            SalesInvoiceReturnController::class,
+            'storeReturn'
+        ]);
 
-    Route::post('/sales-return/index', [
-        SalesInvoiceReturnController::class,
-        'index'
-    ]);
+        Route::post('/sales-return/index', [
+            SalesInvoiceReturnController::class,
+            'index'
+        ]);
 
-    Route::get('/sales-return/{id}', [
-        SalesInvoiceReturnController::class,
-        'show'
-    ]);
+        Route::get('/sales-return/{id}', [
+            SalesInvoiceReturnController::class,
+            'show'
+        ]);
 
-    Route::post('/sales-return/{id}/cancel', [
-        SalesInvoiceReturnController::class,
-        'cancel'
-    ]);
+        Route::post('/sales-return/{id}/cancel', [
+            SalesInvoiceReturnController::class,
+            'cancel'
+        ]);
     });
 });
 
@@ -2117,11 +2122,10 @@ Route::middleware([
         'getCurrentShift'
     ]);
 
-
-Route::get('shifts/{shift}/report', [
-    CashierShiftController::class,
-    'report'
-]);
+    Route::get('shifts/{shift}/report', [
+        CashierShiftController::class,
+        'report'
+    ]);
 
     Route::get('shifts/{shift}', [
         CashierShiftController::class,
@@ -2307,13 +2311,6 @@ Route::middleware([
 
     Route::apiResource('treasury', TreasuryController::class);
 
-
-    /*
-    |--------------------------------------------------------------------------
-    | Treasury / Bank Transfers
-    |--------------------------------------------------------------------------
-    */
-
     Route::post('transfer', [
         TransferController::class,
         'transfer'
@@ -2363,6 +2360,7 @@ Route::middleware([
         AccountController::class,
         'treeStats'
     ])->name('accounts.stats');
+
     Route::post('/', [AccountController::class, 'store'])->name('accounts.store');
     Route::patch('{account}', [AccountController::class, 'update'])->name('accounts.update')->whereNumber('account');
     Route::post('{account}/deactivate', [AccountController::class, 'deactivate'])->name('accounts.deactivate')->whereNumber('account');
@@ -2413,6 +2411,7 @@ Route::middleware([
         JournalEntryController::class,
         'reports'
     ]);
+
     Route::get('/accounting/periods', [AccountingCoreController::class, 'periods']);
     Route::post('/accounting/periods', [AccountingCoreController::class, 'storePeriod']);
     Route::post('/accounting/periods/{period}/close', [AccountingCoreController::class, 'closePeriod']);
@@ -2460,13 +2459,18 @@ Route::middleware([
     'clearAll'
 ]);
 
-// Manufacturing v2 module: additive API for the revisioned, idempotent production workflows.
 
-// Manufacturing V2 module
+/*
+|--------------------------------------------------------------------------
+| Manufacturing V2
+|--------------------------------------------------------------------------
+| ⚠️ NOTE: 'subscription' middleware was intentionally REMOVED to match V1.
+| If you need subscription enforcement, add it to BOTH V1 and V2.
+*/
+
 Route::middleware([
     'auth:sanctum',
     'resolve.tenant',
-    'subscription',
     'module.enabled:manufacturing',
 ])->prefix('manufacturing/v2')->group(function () {
     $c = \App\Http\Controllers\ManufacturingV2Controller::class;
@@ -2521,7 +2525,13 @@ Route::middleware([
     Route::post('orders/{o}/close', [$c, 'close']);
 });
 
-// Independent Recipe & Production Management module
+
+/*
+|--------------------------------------------------------------------------
+| Independent Recipe & Production Management module
+|--------------------------------------------------------------------------
+*/
+
 Route::middleware([
     'auth:sanctum',
     'resolve.tenant',
@@ -2561,5 +2571,3 @@ Route::middleware([
     // Reports
     Route::get('reports/costs', [$c, 'report']);
 });
-
-

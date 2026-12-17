@@ -108,37 +108,81 @@ class ManufacturingController extends Controller
         return response()->json(['status' => true, 'data' => $order->fresh(['product', 'bom'])]);
     }
 
-    public function complete(Request $request, ManufacturingOrder $order)
-    {
-        $data = $request->validate([
-            'produced_quantity' => ['required', 'numeric', 'gt:0'],
-            'warehouse_id' => ['required', 'exists:warehouses,id'],
-            'inventory_account_id' => ['required', 'exists:accounts,id'],
-            'work_in_progress_account_id' => ['required', 'exists:accounts,id'],
-            'quality_status' => ['required', Rule::in(['passed', 'conditional'])],
-            'note' => ['nullable', 'string'],
-        ]);
+ public function complete(Request $request, ManufacturingOrder $order)
+{
+    $data = $request->validate([
+        'produced_quantity' => ['required', 'numeric', 'gt:0'],
+        'warehouse_id' => ['required', 'exists:warehouses,id'],
+        'inventory_account_id' => ['required', 'exists:accounts,id'],
+        'work_in_progress_account_id' => ['required', 'exists:accounts,id'],
+        'quality_status' => ['required', Rule::in(['passed', 'conditional'])],
+        'note' => ['nullable', 'string'],
+    ]);
 
-        $result = DB::transaction(function () use ($data, $order) {
-            $order = ManufacturingOrder::with('bom.items.product')->lockForUpdate()->findOrFail($order->id);
-            abort_if(!in_array($order->status, ['planned', 'in_progress', 'quality_hold']), 422, 'حالة أمر الإنتاج لا تسمح بالإكمال');
-            abort_if(!$order->bom, 422, 'أمر الإنتاج ليس له BOM فعالة');
+    $result = DB::transaction(function () use ($data, $order) {
+        $order = ManufacturingOrder::with('bom.items.product')->lockForUpdate()->findOrFail($order->id);
+        abort_if(!in_array($order->status, ['planned', 'in_progress', 'quality_hold']), 422, 'حالة أمر الإنتاج لا تسمح بالإكمال');
+        abort_if(!$order->bom, 422, 'أمر الإنتاج ليس له BOM فعالة');
 
-            $rawCost = 0;
-            foreach ($order->bom->items as $bomItem) {
-                $required = (float) $bomItem->quantity * (float) $data['produced_quantity'] * (1 + ((float) $bomItem->scrap_percent / 100));
-                $product = $bomItem->product()->lockForUpdate()->firstOrFail();
-                abort_if((float) $product->stock < $required, 422, "المخزون غير كافٍ للخامة: {$product->name}");
-                $unitCost = (float) ($product->cost ?? 0);
-                $totalCost = $required * $unitCost;
-                $product->decrement('stock', $required);
-                $warehouseRow = DB::table('product_warehouse')->where('product_id', $product->id)->where('warehouse_id', $data['warehouse_id'])->lockForUpdate()->first();
-                abort_if(!$warehouseRow || (float) $warehouseRow->stock < $required, 422, "مخزون المستودع غير كافٍ للخامة: {$product->name}");
-                DB::table('product_warehouse')->where('product_id', $product->id)->where('warehouse_id', $data['warehouse_id'])->decrement('stock', $required);
-                InventoryMovement::create(['warehouse_id' => $data['warehouse_id'], 'product_id' => $product->id, 'manufacturing_order_id' => $order->id, 'reference_type' => ManufacturingOrder::class, 'reference_id' => $order->id, 'type' => 'issue', 'quantity' => $required, 'unit_cost' => $unitCost, 'total_cost' => $totalCost, 'note' => $data['note'] ?? 'صرف خامات لأمر إنتاج']);
-                $rawCost += $totalCost;
+        $rawCost = 0;
+        foreach ($order->bom->items as $bomItem) {
+            $required = (float) $bomItem->quantity * (float) $data['produced_quantity']
+                * (1 + ((float) $bomItem->scrap_percent / 100));
+
+            $product = $bomItem->product()->lockForUpdate()->firstOrFail();
+
+            // ✅ احترم issued_quantity — اطرح اللي اتصرف فعلاً
+            $alreadyIssued = (float) \DB::table('manufacturing_order_materials')
+                ->where('manufacturing_order_id', $order->id)
+                ->where('product_id', $product->id)
+                ->value('issued_quantity');
+
+            $toIssue = max(0, $required - $alreadyIssued);
+
+            if ($toIssue <= 0) {
+                continue; // كل الكمية اتصرفت خلاص
             }
 
+            abort_if((float) $product->stock < $toIssue, 422, "المخزون غير كافٍ للخامة: {$product->name}");
+
+            $unitCost = (float) ($product->cost ?? 0);
+            $totalCost = $toIssue * $unitCost;
+
+            $product->decrement('stock', $toIssue);
+
+            $warehouseRow = DB::table('product_warehouse')
+                ->where('product_id', $product->id)
+                ->where('warehouse_id', $data['warehouse_id'])
+                ->lockForUpdate()->first();
+
+            abort_if(
+                !$warehouseRow || (float) $warehouseRow->stock < $toIssue,
+                422,
+                "مخزون المستودع غير كافٍ للخامة: {$product->name}"
+            );
+
+            DB::table('product_warehouse')
+                ->where('product_id', $product->id)
+                ->where('warehouse_id', $data['warehouse_id'])
+                ->decrement('stock', $toIssue);
+
+            InventoryMovement::create([
+                'warehouse_id' => $data['warehouse_id'],
+                'product_id' => $product->id,
+                'manufacturing_order_id' => $order->id,
+                'reference_type' => ManufacturingOrder::class,
+                'reference_id' => $order->id,
+                'type' => 'issue',
+                'quantity' => $toIssue,
+                'unit_cost' => $unitCost,
+                'total_cost' => $totalCost,
+                'note' => $data['note'] ?? 'صرف خامات لأمر إنتاج',
+            ]);
+
+            $rawCost += $totalCost;
+        }
+
+ 
             $finished = $order->product()->lockForUpdate()->firstOrFail();
             $finished->increment('stock', $data['produced_quantity']);
             $finishedWarehouse = DB::table('product_warehouse')->where('product_id', $finished->id)->where('warehouse_id', $data['warehouse_id'])->lockForUpdate()->first();
