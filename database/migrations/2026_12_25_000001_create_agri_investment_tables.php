@@ -12,7 +12,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_locations')) {
             Schema::create('agri_locations', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_locations_tenant_idx')->constrained('tenants', 'agri_locations_tenant_fk')->cascadeOnDelete();
                 $t->string('name');
                 $t->foreignId('branch_id')->nullable()->constrained('branches')->nullOnDelete();
                 $t->decimal('total_feddan', 12, 3)->default(0);
@@ -26,7 +26,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_services')) {
             Schema::create('agri_services', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_services_tenant_idx')->constrained('tenants', 'agri_services_tenant_fk')->cascadeOnDelete();
                 $t->string('name');
                 $t->string('name_ar')->nullable();
                 $t->string('code')->unique()->nullable();
@@ -41,7 +41,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_contracts')) {
             Schema::create('agri_contracts', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_contracts_tenant_idx')->constrained('tenants', 'agri_contracts_tenant_fk')->cascadeOnDelete();
                 $t->string('contract_number')->unique();
                 $t->foreignId('customer_id')->constrained('customers')->restrictOnDelete();
                 $t->foreignId('sales_representative_id')->nullable()->constrained('sales_representatives')->nullOnDelete();
@@ -66,7 +66,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_contract_plots')) {
             Schema::create('agri_contract_plots', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_contract_plots_tenant_idx')->constrained('tenants', 'agri_contract_plots_tenant_fk')->cascadeOnDelete();
                 $t->foreignId('agri_contract_id')->constrained('agri_contracts')->cascadeOnDelete();
                 $t->foreignId('agri_location_id')->constrained('agri_locations')->restrictOnDelete();
                 $t->string('plot_number');
@@ -81,7 +81,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_contract_crops')) {
             Schema::create('agri_contract_crops', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_contract_crops_tenant_idx')->constrained('tenants', 'agri_contract_crops_tenant_fk')->cascadeOnDelete();
                 $t->foreignId('agri_contract_id')->constrained('agri_contracts')->cascadeOnDelete();
                 $t->foreignId('agri_contract_plot_id')->nullable()->constrained('agri_contract_plots')->cascadeOnDelete();
                 $t->foreignId('product_id')->constrained('products')->restrictOnDelete();
@@ -97,7 +97,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_contract_services')) {
             Schema::create('agri_contract_services', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_contract_services_tenant_idx')->constrained('tenants', 'agri_contract_services_tenant_fk')->cascadeOnDelete();
                 $t->foreignId('agri_contract_id')->constrained('agri_contracts')->cascadeOnDelete();
                 $t->foreignId('agri_service_id')->constrained('agri_services')->restrictOnDelete();
                 $t->decimal('price', 15, 2)->default(0);
@@ -111,7 +111,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_installments')) {
             Schema::create('agri_installments', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_installments_tenant_idx')->constrained('tenants', 'agri_installments_tenant_fk')->cascadeOnDelete();
                 $t->foreignId('agri_contract_id')->constrained('agri_contracts')->cascadeOnDelete();
                 $t->integer('sequence');
                 $t->date('due_date')->nullable();

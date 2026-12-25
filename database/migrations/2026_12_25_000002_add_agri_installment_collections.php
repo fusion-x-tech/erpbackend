@@ -11,7 +11,7 @@ return new class extends Migration
         if (!Schema::hasTable('agri_installment_payments')) {
             Schema::create('agri_installment_payments', function (Blueprint $t) {
                 $t->id();
-                $t->foreignId('tenant_id')->nullable()->constrained('tenants')->cascadeOnDelete()->index();
+                $t->foreignId('tenant_id')->nullable()->index('agri_installment_payments_tenant_idx')->constrained('tenants', 'agri_installment_payments_tenant_fk')->cascadeOnDelete();
                 $t->foreignId('agri_contract_id')->constrained('agri_contracts')->cascadeOnDelete();
                 $t->foreignId('agri_installment_id')->constrained('agri_installments')->cascadeOnDelete();
                 $t->decimal('amount', 15, 2);
