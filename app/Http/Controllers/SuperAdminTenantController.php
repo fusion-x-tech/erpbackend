@@ -29,6 +29,7 @@ class SuperAdminTenantController extends Controller
     private const ACTIVITY_MODULES = [
         'manufacturing' => ['manufacturing', 'manufacturing_setup'],
         'contracting' => ['projects'],
+        'agri_investment' => [],
     ];
 
     public function index()
@@ -49,7 +50,7 @@ class SuperAdminTenantController extends Controller
             'admin_name' => ['nullable', 'string', 'max:255'],
             'admin_email' => ['nullable', 'email', 'unique:admins,email'],
             'admin_password' => ['nullable', 'string', 'min:8'],
-            'business_type' => ['nullable', 'in:general,retail,manufacturing,services,automotive,contracting'],
+            'business_type' => ['nullable', 'in:general,retail,manufacturing,services,automotive,contracting,agri_investment'],
         ]);
 
         if (($data['admin_email'] ?? null) && empty($data['admin_password'])) {
@@ -130,7 +131,7 @@ if (!empty($data['admin_email'])) {
         abort_unless((bool) auth()->user()?->super_admin, 403);
         $data = $request->validate([
             'status' => ['sometimes', 'required', 'in:active,suspended,trial,expired'],
-            'business_type' => ['sometimes', 'required', 'in:general,retail,manufacturing,services,automotive,contracting'],
+            'business_type' => ['sometimes', 'required', 'in:general,retail,manufacturing,services,automotive,contracting,agri_investment'],
         ]);
 
         $updates = [];
