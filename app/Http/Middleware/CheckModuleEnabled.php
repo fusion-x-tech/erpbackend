@@ -45,6 +45,9 @@ class CheckModuleEnabled
         if ($module === 'projects' && $activity !== 'contracting') {
             return response()->json(['message' => 'This module is not available for your business activity.'], 403);
         }
+        if ($module === 'agri_investment' && $activity !== 'agri_investment') {
+            return response()->json(['message' => 'This module is not available for your business activity.'], 403);
+        }
         $enabled = TenantModule::query()
             ->where('tenant_id', $user->tenant_id)
             ->where('module_key', $module)

@@ -40,6 +40,7 @@ use App\Http\Controllers\AccountingDocumentController;
 use App\Http\Controllers\LoyaltySettingController;
 use App\Http\Controllers\MediaController;
 use App\Http\Controllers\ManufacturingController;
+use App\Http\Controllers\AgriInvestmentController;
 use App\Http\Controllers\OfferController;
 use App\Http\Controllers\ProductController;
 use App\Http\Controllers\ProjectController;
@@ -83,6 +84,28 @@ use Illuminate\Support\Facades\Route;
 | Authenticated User
 |--------------------------------------------------------------------------
 */
+
+
+Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:agri_investment'])
+    ->prefix('agri')
+    ->group(function () {
+        $agri = AgriInvestmentController::class;
+        Route::get('settings', [$agri, 'settings']);
+        Route::put('settings', [$agri, 'updateSettings']);
+        Route::get('locations', [$agri, 'locations']);
+        Route::post('locations', [$agri, 'storeLocation']);
+        Route::put('locations/{location}', [$agri, 'updateLocation']);
+        Route::delete('locations/{location}', [$agri, 'destroyLocation']);
+        Route::get('services', [$agri, 'services']);
+        Route::post('services', [$agri, 'storeService']);
+        Route::put('services/{service}', [$agri, 'updateService']);
+        Route::delete('services/{service}', [$agri, 'destroyService']);
+        Route::get('contracts', [$agri, 'contracts']);
+        Route::post('contracts', [$agri, 'storeContract']);
+        Route::get('contracts/{contract}', [$agri, 'showContract']);
+        Route::post('contracts/{contract}/cancel', [$agri, 'cancelContract']);
+        Route::post('contracts/{contract}/installments/pay', [$agri, 'payInstallment']);
+    });
 
 Route::middleware(['auth:sanctum', 'resolve.tenant'])
     ->get('/user', function (Request $request) {

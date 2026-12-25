@@ -24,12 +24,12 @@ class SuperAdminTenantController extends Controller
         'product_ledger', 'inventory_transfer_requests', 'representative',
         'projects', 'workflow', 'access_control', 'ai_assistant',
         'automotive_service',
-        'email', 'whatsapp', 'google_calendar', 'google_drive', 'tasks',
+        'email', 'whatsapp', 'google_calendar', 'google_drive', 'tasks', 'agri_investment',
     ];
     private const ACTIVITY_MODULES = [
         'manufacturing' => ['manufacturing', 'manufacturing_setup'],
         'contracting' => ['projects'],
-        'agri_investment' => [],
+        'agri_investment' => ['agri_investment'],
     ];
 
     public function index()
@@ -79,7 +79,7 @@ class SuperAdminTenantController extends Controller
             $globalDefaults = DB::table('global_module_defaults')->pluck('is_enabled', 'module_key')->all();
             $activityModules = self::ACTIVITY_MODULES[$tenant->business_type] ?? [];
             foreach (self::MODULES as $moduleKey) {
-                $activityModule = in_array($moduleKey, ['manufacturing', 'manufacturing_setup', 'projects'], true);
+                $activityModule = in_array($moduleKey, ['manufacturing', 'manufacturing_setup', 'projects', 'agri_investment'], true);
                 $defaultEnabled = !$activityModule || (in_array($moduleKey, $activityModules, true) && (bool) ($globalDefaults[$moduleKey] ?? false));
                 TenantModule::withoutGlobalScopes()->create([
                     'tenant_id' => $tenant->id,
