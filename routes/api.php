@@ -104,6 +104,7 @@ Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:agri_invest
         Route::post('contracts', [$agri, 'storeContract']);
         Route::get('contracts/{contract}', [$agri, 'showContract']);
         Route::post('contracts/{contract}/cancel', [$agri, 'cancelContract']);
+        Route::post('contracts/{contract}/refund', [$agri, 'refundContract']);
         Route::post('contracts/{contract}/installments/pay', [$agri, 'payInstallment']);
     });
 

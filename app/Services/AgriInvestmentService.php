@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\AgriContract;
 use App\Models\AgriContractCrop;
 use App\Models\AgriContractPlot;
+use App\Models\AgriContractRefund;
 use App\Models\AgriContractService;
 use App\Models\AgriInstallment;
 use App\Models\AgriInstallmentPayment;
@@ -26,13 +27,22 @@ class AgriInvestmentService
 
     private const EPS = 0.0005;
 
+    public function __construct(
+        private readonly AgriAccountingPostingService $accounting,
+        private readonly AccountLedgerService $ledger,
+    ) {
+    }
+
     public function create(array $data): AgriContract
     {
         return DB::transaction(function () use ($data) {
             $budget = round((float) $data['budget'], 2);
             $paid = round((float) ($data['paid_amount'] ?? 0), 2);
-            if ($paid < 0 || $paid > $budget) {
-                throw new RuntimeException('المبلغ المدفوع لا يمكن أن يكون أكبر من الميزانية');
+            if ($paid < 0) {
+                throw new RuntimeException('المبلغ المدفوع لا يمكن أن يكون أقل من صفر');
+            }
+            if (empty($data['treasury_id'])) {
+                throw new RuntimeException('يجب اختيار خزنة العقد لتسجيل التحصيلات محاسبياً');
             }
 
             $plotsInput = $data['plots'] ?? [];
@@ -121,6 +131,7 @@ class AgriInvestmentService
             if ($remaining < -0.005) {
                 throw new RuntimeException('المبلغ المدفوع أكبر من إجمالي العقد');
             }
+            $treasury = Treasury::lockForUpdate()->findOrFail((int) $data['treasury_id']);
 
             $contract = AgriContract::create([
                 'contract_number' => $this->nextNumber(),
@@ -171,13 +182,17 @@ class AgriInvestmentService
 
             $this->generateInstallments($contract, $remaining);
 
-            if ($paid > 0 && !empty($data['treasury_id'])) {
-                Treasury::whereKey($data['treasury_id'])->increment('balance', $paid);
+            $this->accounting->postContract($contract);
+            if ($paid > 0) {
+                $this->ledger->initializeTreasuryAccount($treasury);
+                $treasury->increment('balance', $paid);
+                $contract->setRelation('treasury', $treasury);
+                $this->accounting->postInitialCollection($contract, $paid);
             }
 
             return $contract->fresh([
                 'customer', 'salesRepresentative', 'branch', 'treasury', 'currency',
-                'plots.location', 'plots.crops.product', 'services.service', 'installments',
+                'plots.location', 'plots.crops.product', 'services.service', 'installments', 'refunds.treasury',
             ]);
         });
     }
@@ -189,9 +204,96 @@ class AgriInvestmentService
             if ($contract->status === 'cancelled') {
                 throw new RuntimeException('العقد ملغي بالفعل');
             }
+            $refunded = (float) $contract->refunds()->sum('amount');
+            if ((float) $contract->paid_amount - $refunded > 0.005) {
+                throw new RuntimeException('لا يمكن إلغاء العقد قبل رد جميع المبالغ المحصلة للعميل');
+            }
+            $this->accounting->reverseContract($contract);
             $contract->update(['status' => 'cancelled']);
-            $contract->installments()->where('status', 'pending')->update(['status' => 'cancelled']);
-            return $contract->fresh(['plots.location', 'plots.crops.product', 'services.service', 'installments', 'customer']);
+            $contract->installments()->where('status', '!=', 'cancelled')->update(['status' => 'cancelled']);
+            return $contract->fresh(['plots.location', 'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury', 'customer', 'treasury']);
+        });
+    }
+
+    public function refund(int $contractId, float $amount, ?string $notes = null, ?int $createdBy = null): AgriContract
+    {
+        return DB::transaction(function () use ($contractId, $amount, $notes, $createdBy) {
+            $contract = AgriContract::lockForUpdate()->findOrFail($contractId);
+            if ($contract->status !== 'active') {
+                throw new RuntimeException('لا يمكن رد مبلغ لعقد غير نشط');
+            }
+            if (!$contract->treasury_id) {
+                throw new RuntimeException('لا توجد خزنة مرتبطة بالعقد لصرف المبلغ المسترد');
+            }
+
+            $amount = round($amount, 2);
+            $alreadyRefunded = (float) $contract->refunds()->sum('amount');
+            $refundable = round((float) $contract->paid_amount - $alreadyRefunded, 2);
+            if ($amount <= 0 || $amount > $refundable) {
+                throw new RuntimeException("قيمة الرد يجب أن تكون أكبر من صفر ولا تتجاوز المبلغ المحصل غير المسترد ({$refundable})");
+            }
+
+            $treasury = Treasury::lockForUpdate()->findOrFail($contract->treasury_id);
+            $this->ledger->initializeTreasuryAccount($treasury);
+            if ((float) $treasury->balance + 0.005 < $amount) {
+                throw new RuntimeException('رصيد الخزنة لا يكفي لصرف المبلغ المسترد');
+            }
+
+            $refund = AgriContractRefund::create([
+                'agri_contract_id' => $contract->id,
+                'treasury_id' => $treasury->id,
+                'amount' => $amount,
+                'refunded_at' => now(),
+                'notes' => $notes,
+                'created_by' => $createdBy,
+            ]);
+            $treasury->decrement('balance', $amount);
+            $refund->setRelation('contract', $contract->loadMissing('customer'));
+            $refund->setRelation('treasury', $treasury);
+            $this->accounting->postRefund($refund);
+
+            $remainingRefund = $amount;
+            $installments = AgriInstallment::where('agri_contract_id', $contract->id)
+                ->where('paid_amount', '>', 0)
+                ->orderByDesc('sequence')
+                ->lockForUpdate()
+                ->get();
+
+            foreach ($installments as $installment) {
+                if ($remainingRefund <= 0.005) {
+                    break;
+                }
+                $reversedPayment = min($remainingRefund, (float) $installment->paid_amount);
+                $installment->paid_amount = round((float) $installment->paid_amount - $reversedPayment, 2);
+                $remainingRefund = round($remainingRefund - $reversedPayment, 2);
+                $installment->status = $installment->paid_amount >= (float) $installment->amount - 0.005
+                    ? 'paid'
+                    : ($installment->paid_amount > 0 ? 'partial' : 'pending');
+                if ($installment->paid_amount <= 0) {
+                    $installment->paid_at = null;
+                }
+                $installment->save();
+            }
+
+            if ($remainingRefund > 0.005) {
+                $lastDueDate = AgriInstallment::where('agri_contract_id', $contract->id)->max('due_date')
+                    ?: $contract->start_date?->toDateString()
+                    ?: now()->toDateString();
+                $months = (int) (self::FREQUENCIES[$contract->payment_frequency]['months'] ?? 1);
+                $sequence = (int) AgriInstallment::where('agri_contract_id', $contract->id)->max('sequence') + 1;
+                AgriInstallment::create([
+                    'agri_contract_id' => $contract->id,
+                    'sequence' => $sequence,
+                    'due_date' => Carbon::parse($lastDueDate)->addMonths($months)->toDateString(),
+                    'amount' => $remainingRefund,
+                    'paid_amount' => 0,
+                    'status' => 'pending',
+                    'is_extension' => true,
+                    'note' => 'قسط مستحق مقابل مبلغ مسترد للعميل',
+                ]);
+            }
+
+            return $contract->fresh(['customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury']);
         });
     }
 
@@ -226,9 +328,14 @@ class AgriInvestmentService
             if ($amount > $remainingOnInstallment + 0.005) {
                 throw new RuntimeException('المبلغ أكبر من المتبقي على هذا القسط');
             }
+            if (!$contract->treasury_id) {
+                throw new RuntimeException('لا توجد خزنة مرتبطة بالعقد لتسجيل التحصيل');
+            }
+            $treasury = Treasury::lockForUpdate()->findOrFail($contract->treasury_id);
+            $this->ledger->initializeTreasuryAccount($treasury);
 
             // 1) Log the collection (تاريخ التحصيلة).
-            AgriInstallmentPayment::create([
+            $payment = AgriInstallmentPayment::create([
                 'agri_contract_id' => $contract->id,
                 'agri_installment_id' => $installment->id,
                 'amount' => $amount,
@@ -248,10 +355,9 @@ class AgriInvestmentService
 
             $contract->paid_amount = round((float) $contract->paid_amount + $amount, 2);
             $contract->save();
-
-            if ($contract->treasury_id) {
-                Treasury::whereKey($contract->treasury_id)->increment('balance', $amount);
-            }
+            $treasury->increment('balance', $amount);
+            $payment->setRelation('contract', $contract->loadMissing('customer', 'treasury'));
+            $this->accounting->postInstallmentCollection($payment);
 
             // 2) Partial payment handling (الترحيل للشهر اللي بعده):
             // The shortfall stays recorded ONCE on this installment
@@ -266,7 +372,7 @@ class AgriInvestmentService
                 $this->handleShortfall($contract, $installment, $shortfall, $promisedAt);
             }
 
-            return $contract->fresh(['installments.payments', 'plots.location', 'plots.crops.product', 'services.service', 'customer']);
+            return $contract->fresh(['installments.payments', 'plots.location', 'plots.crops.product', 'services.service', 'customer', 'treasury', 'refunds.treasury']);
         });
     }
 

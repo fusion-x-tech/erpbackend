@@ -189,7 +189,7 @@ class AgriInvestmentController extends Controller
     public function contracts(Request $request)
     {
         $contracts = AgriContract::query()
-            ->with(['customer', 'salesRepresentative', 'branch', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments'])
+            ->with(['customer', 'salesRepresentative', 'branch', 'treasury', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury'])
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->status))
             ->when($request->filled('customer_id'), fn ($q) => $q->where('customer_id', $request->customer_id))
             ->when($request->filled('search'), fn ($q) => $q->where(function ($w) use ($request) {
@@ -216,7 +216,7 @@ class AgriInvestmentController extends Controller
             'customer_id' => 'required|exists:customers,id',
             'sales_representative_id' => 'nullable|exists:sales_representatives,id',
             'branch_id' => 'nullable|exists:branches,id',
-            'treasury_id' => 'nullable|exists:treasuries,id',
+            'treasury_id' => 'required|exists:treasuries,id',
             'currency_id' => 'nullable|exists:currencies,id',
             'budget' => 'required|numeric|min:0',
             'paid_amount' => 'nullable|numeric|min:0',
@@ -251,7 +251,7 @@ class AgriInvestmentController extends Controller
 
     public function showContract(AgriContract $contract)
     {
-        $contract->load(['customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments']);
+        $contract->load(['customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury']);
         return response()->json(['data' => $this->contractArray($contract)]);
     }
 
@@ -288,8 +288,37 @@ class AgriInvestmentController extends Controller
         return response()->json(['data' => $this->contractArray($updated)]);
     }
 
+    public function refundContract(Request $request, AgriContract $contract)
+    {
+        $data = $request->validate([
+            'amount' => 'required|numeric|gt:0',
+            'notes' => 'nullable|string|max:1000',
+        ]);
+        try {
+            $updated = $this->service->refund(
+                $contract->id,
+                (float) $data['amount'],
+                $data['notes'] ?? null,
+                $request->user()?->id,
+            );
+        } catch (\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+        return response()->json(['data' => $this->contractArray($updated)]);
+    }
+
     private function contractArray(AgriContract $c): array
     {
+        $refundedAmount = $c->relationLoaded('refunds')
+            ? (float) $c->refunds->sum('amount')
+            : (float) $c->refunds()->sum('amount');
+        $installmentCollections = $c->relationLoaded('installments')
+            ? $c->installments->sum(fn ($installment) => $installment->relationLoaded('payments')
+                ? (float) $installment->payments->sum('amount')
+                : (float) $installment->payments()->sum('amount'))
+            : (float) $c->installments()->with('payments')->get()->sum(fn ($installment) => $installment->payments->sum('amount'));
+        $initialPaymentAmount = max(0, round((float) $c->paid_amount - $installmentCollections, 2));
+        $netPaidAmount = round((float) $c->paid_amount - $refundedAmount, 2);
         return [
             'id' => $c->id,
             'contract_number' => $c->contract_number,
@@ -297,12 +326,17 @@ class AgriInvestmentController extends Controller
             'customer' => $c->customer ? ['id' => $c->customer->id, 'name' => $c->customer->name, 'phone' => $c->customer->phone] : null,
             'sales_representative' => $c->salesRepresentative ? ['id' => $c->salesRepresentative->id, 'name' => $c->salesRepresentative->name] : null,
             'branch' => $c->branch?->name,
+            'treasury_id' => $c->treasury_id,
+            'treasury_name' => $c->treasury?->name,
             'budget' => (float) $c->budget,
             'paid_amount' => (float) $c->paid_amount,
+            'initial_payment_amount' => $initialPaymentAmount,
+            'refunded_amount' => $refundedAmount,
+            'net_paid_amount' => $netPaidAmount,
             'crops_total' => (float) $c->crops_total,
             'services_total' => (float) $c->services_total,
             'grand_total' => (float) $c->grand_total,
-            'remaining_amount' => round((float) $c->grand_total - (float) $c->paid_amount, 2),
+            'remaining_amount' => $c->status === 'cancelled' ? 0 : round((float) $c->grand_total - $netPaidAmount, 2),
             'payment_frequency' => $c->payment_frequency,
             'start_date' => $c->start_date?->format('Y-m-d'),
             'status' => $c->status,
@@ -329,6 +363,14 @@ class AgriInvestmentController extends Controller
                 'service_name' => $s->service?->name_ar ?: $s->service?->name,
                 'price' => (float) $s->price,
                 'notes' => $s->notes,
+            ])->values(),
+            'refunds' => ($c->relationLoaded('refunds') ? $c->refunds : collect())->map(fn ($refund) => [
+                'id' => $refund->id,
+                'amount' => (float) $refund->amount,
+                'refunded_at' => $refund->refunded_at?->format('Y-m-d H:i'),
+                'treasury_name' => $refund->treasury?->name,
+                'notes' => $refund->notes,
+                'created_by' => $refund->created_by,
             ])->values(),
             'installments' => $c->installments->map(fn ($i) => [
                 'id' => $i->id,

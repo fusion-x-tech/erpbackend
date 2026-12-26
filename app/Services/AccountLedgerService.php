@@ -95,7 +95,16 @@ class AccountLedgerService
     {
         if ($entity->account_id) {
             $account = Account::query()->find($entity->account_id);
-            if ($account) return $account;
+            if ($account) {
+                if ($seedOpeningBalance && !$account->journalEntryLines()->exists() && (float) ($entity->balance ?? 0) > 0) {
+                    $account->forceFill([
+                        'debit' => round((float) $entity->balance, 2),
+                        'credit' => 0,
+                        'balance' => round((float) $entity->balance, 2),
+                    ])->save();
+                }
+                return $account;
+            }
         }
 
         $kind = $entity instanceof Treasury ? 'TREASURY' : 'BANK';

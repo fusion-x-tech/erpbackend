@@ -59,4 +59,9 @@ class AgriContract extends BaseModel
     {
         return $this->hasMany(AgriInstallment::class, 'agri_contract_id')->orderBy('sequence');
     }
+
+    public function refunds()
+    {
+        return $this->hasMany(AgriContractRefund::class, 'agri_contract_id')->orderBy('refunded_at')->orderBy('id');
+    }
 }

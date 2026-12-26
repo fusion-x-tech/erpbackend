@@ -1,0 +1,28 @@
+<?php
+
+namespace App\Models;
+
+class AgriContractRefund extends BaseModel
+{
+    protected $guarded = ['id'];
+
+    protected $casts = [
+        'amount' => 'decimal:2',
+        'refunded_at' => 'datetime',
+    ];
+
+    public function contract()
+    {
+        return $this->belongsTo(AgriContract::class, 'agri_contract_id');
+    }
+
+    public function treasury()
+    {
+        return $this->belongsTo(Treasury::class);
+    }
+
+    public function createdBy()
+    {
+        return $this->belongsTo(User::class, 'created_by');
+    }
+}
