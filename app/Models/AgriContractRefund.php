@@ -1,9 +1,10 @@
 <?php
 
 namespace App\Models;
-
+use App\Traits\HasCreatorActor;
 class AgriContractRefund extends BaseModel
 {
+    use HasCreatorActor;
     protected $guarded = ['id'];
 
     protected $casts = [

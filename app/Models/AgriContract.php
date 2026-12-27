@@ -2,66 +2,51 @@
 
 namespace App\Models;
 
+use App\Traits\HasCreatorActor;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
 class AgriContract extends BaseModel
 {
+    use HasCreatorActor;
+
     protected $guarded = ['id'];
 
     protected $casts = [
         'start_date' => 'date',
+        'first_due_date' => 'date',
+        'services_first_due_date' => 'date',
         'budget' => 'decimal:2',
         'paid_amount' => 'decimal:2',
         'crops_total' => 'decimal:2',
         'services_total' => 'decimal:2',
+        'services_down_amount' => 'decimal:2',
         'grand_total' => 'decimal:2',
+        'down_payment_info' => 'array',
+        'services_payment_info' => 'array',
     ];
 
-    public function customer()
-    {
-        return $this->belongsTo(Customer::class);
-    }
+    public function customer(): BelongsTo { return $this->belongsTo(Customer::class); }
+    public function salesRepresentative(): BelongsTo { return $this->belongsTo(SalesRepresentative::class); }
+    public function branch(): BelongsTo { return $this->belongsTo(Branch::class); }
+    public function treasury(): BelongsTo { return $this->belongsTo(Treasury::class); }
+    public function currency(): BelongsTo { return $this->belongsTo(Currency::class); }
 
-    public function salesRepresentative()
-    {
-        return $this->belongsTo(SalesRepresentative::class);
-    }
+    /** Legacy relation: filled only when the creator is a User. */
+    public function createdBy(): BelongsTo { return $this->belongsTo(User::class, 'created_by'); }
 
-    public function branch()
-    {
-        return $this->belongsTo(Branch::class);
-    }
+    public function plots(): HasMany { return $this->hasMany(AgriContractPlot::class, 'agri_contract_id'); }
+    public function crops(): HasMany { return $this->hasMany(AgriContractCrop::class, 'agri_contract_id'); }
+    public function services(): HasMany { return $this->hasMany(AgriContractService::class, 'agri_contract_id'); }
 
-    public function treasury()
-    {
-        return $this->belongsTo(Treasury::class);
-    }
-
-    public function currency()
-    {
-        return $this->belongsTo(Currency::class);
-    }
-
-    public function plots()
-    {
-        return $this->hasMany(AgriContractPlot::class, 'agri_contract_id');
-    }
-
-    public function crops()
-    {
-        return $this->hasMany(AgriContractCrop::class, 'agri_contract_id');
-    }
-
-    public function services()
-    {
-        return $this->hasMany(AgriContractService::class, 'agri_contract_id');
-    }
-
-    public function installments()
+    public function installments(): HasMany
     {
         return $this->hasMany(AgriInstallment::class, 'agri_contract_id')->orderBy('sequence');
     }
 
-    public function refunds()
+    public function refunds(): HasMany
     {
-        return $this->hasMany(AgriContractRefund::class, 'agri_contract_id')->orderBy('refunded_at')->orderBy('id');
+        return $this->hasMany(AgriContractRefund::class, 'agri_contract_id')
+            ->orderBy('refunded_at')->orderBy('id');
     }
 }

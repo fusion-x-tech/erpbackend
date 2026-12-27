@@ -6,55 +6,52 @@ use App\Models\AgriContract;
 use App\Models\AgriLocation;
 use App\Models\AgriService;
 use App\Services\AgriInvestmentService;
+use App\Support\AgriPayment;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 class AgriInvestmentController extends Controller
 {
+    private const RELATIONS = [
+        'customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location',
+        'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury',
+    ];
+
+    private const BUSINESS_TYPES = [
+        'general' => 'عام', 'retail' => 'تجزئة ومبيعات', 'manufacturing' => 'مصنع وتصنيع', 'services' => 'خدمات',
+        'automotive' => 'خدمات سيارات', 'contracting' => 'مقاولات ومشروعات', 'agri_investment' => 'استثمار زراعي',
+    ];
+
     public function __construct(private AgriInvestmentService $service)
     {
     }
 
-    // ---------- Settings: business type (comes from the tenant record) ----------
+    // ---------- Settings ----------
     private function currentBusinessType(): string
     {
         $user = auth()->user();
-        if ($user && isset($user->tenant_id) && $user->tenant_id) {
+        if ($user?->tenant_id) {
             $tenant = \App\Models\Tenant::withoutGlobalScopes()->find($user->tenant_id);
-            if ($tenant && $tenant->business_type) {
+            if ($tenant?->business_type) {
                 return (string) $tenant->business_type;
             }
         }
-        if ($user && isset($user->business_type) && $user->business_type) {
-            return (string) $user->business_type;
-        }
-        return 'general';
+        return (string) ($user?->business_type ?: 'general');
     }
 
     public function settings()
     {
         return response()->json([
             'business_type' => $this->currentBusinessType(),
-            'business_types' => [
-                ['value' => 'general', 'label' => 'عام'],
-                ['value' => 'retail', 'label' => 'تجزئة ومبيعات'],
-                ['value' => 'manufacturing', 'label' => 'مصنع وتصنيع'],
-                ['value' => 'services', 'label' => 'خدمات'],
-                ['value' => 'automotive', 'label' => 'خدمات سيارات'],
-                ['value' => 'contracting', 'label' => 'مقاولات ومشروعات'],
-                ['value' => 'agri_investment', 'label' => 'استثمار زراعي'],
-            ],
+            'business_types' => collect(self::BUSINESS_TYPES)
+                ->map(fn ($label, $value) => compact('value', 'label'))->values(),
         ]);
     }
 
     public function updateSettings(Request $request)
     {
-        // Business type is managed by the Super Admin per tenant; this
-        // endpoint stays read-compatible and only reports the current value.
-        $request->validate([
-            'business_type' => ['nullable', Rule::in(['general', 'retail', 'manufacturing', 'services', 'automotive', 'contracting', 'agri_investment'])],
-        ]);
+        // Business type is managed by the Super Admin; read-only here.
+        $request->validate(['business_type' => ['nullable', Rule::in(array_keys(self::BUSINESS_TYPES))]]);
         return $this->settings();
     }
 
@@ -63,35 +60,33 @@ class AgriInvestmentController extends Controller
     {
         $locations = AgriLocation::query()
             ->when($request->filled('active'), fn ($q) => $q->where('active', $request->boolean('active')))
-            ->orderBy('id')
-            ->get()
+            ->orderBy('id')->get()
             ->map(fn (AgriLocation $l) => $this->locationArray($l));
 
         return response()->json(['data' => $locations]);
     }
 
-    public function storeLocation(Request $request)
+    private function locationRules(string $required): array
     {
-        $data = $request->validate([
-            'name' => 'required|string|max:255',
+        return [
+            'name' => "$required|string|max:255",
             'branch_id' => 'nullable|exists:branches,id',
-            'total_feddan' => 'required|numeric|min:0',
+            'total_feddan' => "$required|numeric|min:0",
             'notes' => 'nullable|string',
             'active' => 'nullable|boolean',
-        ]);
-        $location = AgriLocation::create($data + ['active' => $data['active'] ?? true]);
+        ];
+    }
+
+    public function storeLocation(Request $request)
+    {
+        $data = $request->validate($this->locationRules('required'));
+        $location = AgriLocation::create($data + ['active' => true]);
         return response()->json(['data' => $this->locationArray($location->fresh())], 201);
     }
 
     public function updateLocation(Request $request, AgriLocation $location)
     {
-        $data = $request->validate([
-            'name' => 'sometimes|string|max:255',
-            'branch_id' => 'nullable|exists:branches,id',
-            'total_feddan' => 'sometimes|numeric|min:0',
-            'notes' => 'nullable|string',
-            'active' => 'nullable|boolean',
-        ]);
+        $data = $request->validate($this->locationRules('sometimes'));
         $used = $location->usedFeddan();
         if (isset($data['total_feddan']) && (float) $data['total_feddan'] < $used) {
             return response()->json(['message' => "الإجمالي لا يمكن أن يكون أقل من المحجوز حالياً ({$used})"], 422);
@@ -123,8 +118,7 @@ class AgriInvestmentController extends Controller
             'notes' => $l->notes,
             'active' => (bool) $l->active,
             'plots' => $l->plots()->whereHas('contract', fn ($q) => $q->where('status', 'active'))
-                ->with(['contract.customer'])
-                ->get()
+                ->with(['contract.customer'])->get()
                 ->map(fn ($p) => [
                     'id' => $p->id,
                     'plot_number' => $p->plot_number,
@@ -137,42 +131,37 @@ class AgriInvestmentController extends Controller
         ];
     }
 
-    // ---------- Services (secondary services) ----------
+    // ---------- Services ----------
     public function services(Request $request)
     {
         $services = AgriService::query()
             ->when($request->filled('active'), fn ($q) => $q->where('active', $request->boolean('active')))
-            ->orderBy('sort_order')->orderBy('id')
-            ->get();
+            ->orderBy('sort_order')->orderBy('id')->get();
 
         return response()->json(['data' => $services]);
     }
 
-    public function storeService(Request $request)
+    private function serviceRules(string $required, ?int $ignore = null): array
     {
-        $data = $request->validate([
-            'name' => 'required|string|max:255',
+        return [
+            'name' => "$required|string|max:255",
             'name_ar' => 'nullable|string|max:255',
-            'code' => 'nullable|string|max:100|unique:agri_services,code',
+            'code' => ['nullable', 'string', 'max:100', Rule::unique('agri_services', 'code')->ignore($ignore)],
             'active' => 'nullable|boolean',
             'sort_order' => 'nullable|integer',
             'notes' => 'nullable|string',
-        ]);
-        $service = AgriService::create($data + ['active' => $data['active'] ?? true]);
-        return response()->json(['data' => $service], 201);
+        ];
+    }
+
+    public function storeService(Request $request)
+    {
+        $data = $request->validate($this->serviceRules('required'));
+        return response()->json(['data' => AgriService::create($data + ['active' => true])], 201);
     }
 
     public function updateService(Request $request, AgriService $service)
     {
-        $data = $request->validate([
-            'name' => 'sometimes|string|max:255',
-            'name_ar' => 'nullable|string|max:255',
-            'code' => ['nullable', 'string', 'max:100', Rule::unique('agri_services', 'code')->ignore($service->id)],
-            'active' => 'nullable|boolean',
-            'sort_order' => 'nullable|integer',
-            'notes' => 'nullable|string',
-        ]);
-        $service->update($data);
+        $service->update($request->validate($this->serviceRules('sometimes', $service->id)));
         return response()->json(['data' => $service->fresh()]);
     }
 
@@ -189,7 +178,7 @@ class AgriInvestmentController extends Controller
     public function contracts(Request $request)
     {
         $contracts = AgriContract::query()
-            ->with(['customer', 'salesRepresentative', 'branch', 'treasury', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury'])
+            ->with(self::RELATIONS)
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->status))
             ->when($request->filled('customer_id'), fn ($q) => $q->where('customer_id', $request->customer_id))
             ->when($request->filled('search'), fn ($q) => $q->where(function ($w) use ($request) {
@@ -212,15 +201,16 @@ class AgriInvestmentController extends Controller
 
     public function storeContract(Request $request)
     {
-        $data = $request->validate([
+        $frequency = Rule::in(array_keys(AgriInvestmentService::FREQUENCIES));
+        $method = Rule::in(AgriPayment::METHODS);
+
+        $rules = [
             'customer_id' => 'required|exists:customers,id',
             'sales_representative_id' => 'nullable|exists:sales_representatives,id',
             'branch_id' => 'nullable|exists:branches,id',
             'treasury_id' => 'required|exists:treasuries,id',
             'currency_id' => 'nullable|exists:currencies,id',
-            'budget' => 'required|numeric|min:0',
-            'paid_amount' => 'nullable|numeric|min:0',
-            'payment_frequency' => 'required|in:monthly,quarterly,half_yearly,yearly',
+            'budget' => 'required|numeric|gt:0',
             'start_date' => 'nullable|date',
             'notes' => 'nullable|string',
             'plots' => 'required|array|min:1',
@@ -236,89 +226,96 @@ class AgriInvestmentController extends Controller
             'services.*.agri_service_id' => 'required|exists:agri_services,id',
             'services.*.price' => 'required|numeric|min:0',
             'services.*.notes' => 'nullable|string',
-        ]);
-
-        $data['created_by'] = $request->user()?->id;
-
-        try {
-            $contract = $this->service->create($data);
-        } catch (\RuntimeException $e) {
-            return response()->json(['message' => $e->getMessage()], 422);
+            'payment_frequency' => ['required', $frequency],
+            'services_payment_frequency' => ['nullable', $frequency],
+        ];
+        foreach (['', 'services_'] as $p) {
+            $rules += [
+                "{$p}duration_years" => 'nullable|integer|min:1|max:10',
+                "{$p}first_due_date" => 'nullable|date',
+                "{$p}paid_amount" => 'nullable|numeric|min:0',
+                "{$p}schedule" => 'nullable|array|max:120',
+                "{$p}schedule.*.due_date" => 'required|date',
+                "{$p}schedule.*.amount" => 'required|numeric|gt:0',
+                "{$p}down_payment" => 'nullable|array',
+                "{$p}down_payment.method" => ['nullable', $method],
+                "{$p}down_payment.receipt_number" => 'nullable|string|max:100',
+                "{$p}down_payment.reference" => 'nullable|string|max:100',
+                "{$p}down_payment.bank_name" => 'nullable|string|max:150',
+                "{$p}down_payment.cheque_number" => 'nullable|string|max:100',
+                "{$p}down_payment.cheque_date" => 'nullable|date',
+            ];
         }
 
-        return response()->json(['data' => $this->contractArray($contract)], 201);
+        $data = $request->validate($rules);
+        $data['created_by'] = $request->user()?->id;
+
+        return $this->respond(fn () => $this->service->create($data), 201);
     }
 
     public function showContract(AgriContract $contract)
     {
-        $contract->load(['customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury']);
-        return response()->json(['data' => $this->contractArray($contract)]);
+        return response()->json(['data' => $this->contractArray($contract->load(self::RELATIONS))]);
     }
 
     public function cancelContract(AgriContract $contract)
     {
-        try {
-            $updated = $this->service->cancel($contract->id);
-        } catch (\RuntimeException $e) {
-            return response()->json(['message' => $e->getMessage()], 422);
-        }
-        return response()->json(['data' => $this->contractArray($updated)]);
+        return $this->respond(fn () => $this->service->cancel($contract->id));
     }
 
     public function payInstallment(Request $request, AgriContract $contract)
     {
         $data = $request->validate([
             'installment_id' => 'required|exists:agri_installments,id',
-            'amount' => 'required|numeric|gt:0',
+            'amount' => 'required|numeric|min:0',
+            'payment_method' => ['required', Rule::in(AgriPayment::METHODS)],
+            'receipt_number' => 'nullable|string|max:100',
+            'reference' => 'nullable|string|max:100',
+            'bank_name' => 'nullable|string|max:150',
+            'cheque_number' => 'nullable|string|max:100',
+            'cheque_date' => 'nullable|date',
             'promised_at' => 'nullable|date',
             'notes' => 'nullable|string|max:1000',
         ]);
-        try {
-            $updated = $this->service->payInstallment(
-                $contract->id,
-                (int) $data['installment_id'],
-                (float) $data['amount'],
-                $data['promised_at'] ?? null,
-                $data['notes'] ?? null,
-                $request->user()?->id,
-            );
-        } catch (\RuntimeException $e) {
-            return response()->json(['message' => $e->getMessage()], 422);
-        }
-        return response()->json(['data' => $this->contractArray($updated)]);
+
+        return $this->respond(fn () => $this->service->payInstallment(
+            $contract->id,
+            (int) $data['installment_id'],
+            (float) $data['amount'],
+            ['method' => $data['payment_method']] + $data,
+            $data['promised_at'] ?? null,
+            $data['notes'] ?? null,
+            $request->user()?->id,
+        ));
     }
 
     public function refundContract(Request $request, AgriContract $contract)
     {
-        $data = $request->validate([
-            'amount' => 'required|numeric|gt:0',
-            'notes' => 'nullable|string|max:1000',
-        ]);
+        $data = $request->validate(['amount' => 'required|numeric|gt:0', 'notes' => 'nullable|string|max:1000']);
+
+        return $this->respond(fn () => $this->service->refund(
+            $contract->id, (float) $data['amount'], $data['notes'] ?? null, $request->user()?->id
+        ));
+    }
+
+    private function respond(callable $action, int $status = 200)
+    {
         try {
-            $updated = $this->service->refund(
-                $contract->id,
-                (float) $data['amount'],
-                $data['notes'] ?? null,
-                $request->user()?->id,
-            );
+            $contract = $action();
         } catch (\RuntimeException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
-        return response()->json(['data' => $this->contractArray($updated)]);
+        return response()->json(['data' => $this->contractArray($contract)], $status);
     }
 
     private function contractArray(AgriContract $c): array
     {
-        $refundedAmount = $c->relationLoaded('refunds')
-            ? (float) $c->refunds->sum('amount')
-            : (float) $c->refunds()->sum('amount');
-        $installmentCollections = $c->relationLoaded('installments')
-            ? $c->installments->sum(fn ($installment) => $installment->relationLoaded('payments')
-                ? (float) $installment->payments->sum('amount')
-                : (float) $installment->payments()->sum('amount'))
-            : (float) $c->installments()->with('payments')->get()->sum(fn ($installment) => $installment->payments->sum('amount'));
-        $initialPaymentAmount = max(0, round((float) $c->paid_amount - $installmentCollections, 2));
-        $netPaidAmount = round((float) $c->paid_amount - $refundedAmount, 2);
+        $c->loadMissing(self::RELATIONS);
+        $refunded = (float) $c->refunds->sum('amount');
+        $collected = (float) $c->installments->sum(fn ($i) => $i->payments->sum('amount'));
+        $net = round((float) $c->paid_amount - $refunded, 2);
+        $date = fn ($d, $f = 'Y-m-d') => $d ? \Carbon\Carbon::parse($d)->format($f) : null;
+
         return [
             'id' => $c->id,
             'contract_number' => $c->contract_number,
@@ -330,18 +327,26 @@ class AgriInvestmentController extends Controller
             'treasury_name' => $c->treasury?->name,
             'budget' => (float) $c->budget,
             'paid_amount' => (float) $c->paid_amount,
-            'initial_payment_amount' => $initialPaymentAmount,
-            'refunded_amount' => $refundedAmount,
-            'net_paid_amount' => $netPaidAmount,
+            'initial_payment_amount' => max(0, round((float) $c->paid_amount - $collected, 2)),
+            'refunded_amount' => $refunded,
+            'net_paid_amount' => $net,
             'crops_total' => (float) $c->crops_total,
             'services_total' => (float) $c->services_total,
             'grand_total' => (float) $c->grand_total,
-            'remaining_amount' => $c->status === 'cancelled' ? 0 : round((float) $c->grand_total - $netPaidAmount, 2),
+            'remaining_amount' => $c->status === 'cancelled' ? 0 : round((float) $c->grand_total - $net, 2),
             'payment_frequency' => $c->payment_frequency,
-            'start_date' => $c->start_date?->format('Y-m-d'),
+            'duration_years' => (int) $c->duration_years,
+            'first_due_date' => $date($c->first_due_date),
+            'down_payment_info' => $c->down_payment_info,
+            'services_payment_frequency' => $c->services_payment_frequency,
+            'services_duration_years' => (int) $c->services_duration_years,
+            'services_first_due_date' => $date($c->services_first_due_date),
+            'services_down_amount' => (float) $c->services_down_amount,
+            'services_payment_info' => $c->services_payment_info,
+            'start_date' => $date($c->start_date),
             'status' => $c->status,
             'notes' => $c->notes,
-            'created_at' => $c->created_at?->format('Y-m-d H:i'),
+            'created_at' => $date($c->created_at, 'Y-m-d H:i'),
             'plots' => $c->plots->map(fn ($p) => [
                 'id' => $p->id,
                 'agri_location_id' => $p->agri_location_id,
@@ -364,30 +369,37 @@ class AgriInvestmentController extends Controller
                 'price' => (float) $s->price,
                 'notes' => $s->notes,
             ])->values(),
-            'refunds' => ($c->relationLoaded('refunds') ? $c->refunds : collect())->map(fn ($refund) => [
-                'id' => $refund->id,
-                'amount' => (float) $refund->amount,
-                'refunded_at' => $refund->refunded_at?->format('Y-m-d H:i'),
-                'treasury_name' => $refund->treasury?->name,
-                'notes' => $refund->notes,
-                'created_by' => $refund->created_by,
+            'refunds' => $c->refunds->map(fn ($r) => [
+                'id' => $r->id,
+                'amount' => (float) $r->amount,
+                'refunded_at' => $date($r->refunded_at, 'Y-m-d H:i'),
+                'treasury_name' => $r->treasury?->name,
+                'notes' => $r->notes,
+                'created_by' => $r->created_by,
             ])->values(),
             'installments' => $c->installments->map(fn ($i) => [
                 'id' => $i->id,
+                'type' => $i->type,
                 'sequence' => $i->sequence,
-                'due_date' => $i->due_date?->format('Y-m-d'),
+                'due_date' => $date($i->due_date),
                 'amount' => (float) $i->amount,
                 'paid_amount' => (float) $i->paid_amount,
                 'remaining' => round((float) $i->amount - (float) $i->paid_amount, 2),
                 'status' => $i->status,
-                'paid_at' => $i->paid_at?->format('Y-m-d H:i'),
+                'paid_at' => $date($i->paid_at, 'Y-m-d H:i'),
                 'is_extension' => (bool) $i->is_extension,
-                'promised_at' => $i->promised_at?->format('Y-m-d H:i'),
+                'promised_at' => $date($i->promised_at),
                 'note' => $i->note,
-                'payments' => ($i->relationLoaded('payments') ? $i->payments : collect())->map(fn ($p) => [
+                'payments' => $i->payments->map(fn ($p) => [
                     'id' => $p->id,
                     'amount' => (float) $p->amount,
-                    'paid_at' => $p->paid_at?->format('Y-m-d H:i'),
+                    'payment_method' => $p->payment_method,
+                    'receipt_number' => $p->receipt_number,
+                    'reference' => $p->reference,
+                    'bank_name' => $p->bank_name,
+                    'cheque_number' => $p->cheque_number,
+                    'cheque_date' => $date($p->cheque_date),
+                    'paid_at' => $date($p->paid_at, 'Y-m-d H:i'),
                     'notes' => $p->notes,
                     'created_by' => $p->created_by,
                 ])->values(),
