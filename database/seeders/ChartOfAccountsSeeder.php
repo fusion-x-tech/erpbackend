@@ -16,7 +16,8 @@ class ChartOfAccountsSeeder extends Seeder
         } else {
             DB::statement('PRAGMA foreign_keys = OFF');
         }
-        Account::truncate();
+        // delete() stays inside the caller's transaction; TRUNCATE would commit it (and break test isolation).
+        DB::table('accounts')->delete();
         if (DB::connection()->getDriverName() === 'mysql') {
             DB::statement('SET FOREIGN_KEY_CHECKS=1');
         } else {

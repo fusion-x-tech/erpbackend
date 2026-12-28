@@ -4,14 +4,41 @@ namespace App\Http\Controllers;
 use App\Models\Permission;
 use App\Models\Role;
 use App\Models\Employee;
+use App\Models\Tenant;
+use App\Support\TenantModuleAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Schema;
 
 class AdvancedAccessController extends Controller
 {
-   
-public function permissions(Request $request) { abort_unless($this->canManage($request), 403); $column = Permission::identifierColumn(); $query = Permission::query()->orderBy($column); if (Schema::hasColumn('permissions', 'module')) $query->orderBy('module'); return response()->json(['data'=>$query->get()]); }
-   
+    /**
+     * الصلاحيات اللي ينفع تتوزع. الشركة تشوف صلاحيات موديلاتها المفتوحة بس،
+     * والسوبر أدمن يقدر يحدد شركة بـ tenant_id.
+     */
+    public function permissions(Request $request)
+    {
+        abort_unless($this->canManage($request), 403);
+        $user = $request->user();
+        $column = Permission::identifierColumn();
+        $tenantId = ($user->super_admin ?? false) ? $request->integer('tenant_id') : (int) $user->tenant_id;
+        $tenant = $tenantId ? Tenant::withoutGlobalScopes()->find($tenantId) : null;
+
+        $permissions = Permission::query()->orderBy($column)->get();
+        if ($tenant) {
+            $visible = TenantModuleAccess::permissionFilter($tenant);
+            $permissions = $permissions->filter(fn (Permission $p) => $visible((string) $p->{$column}));
+        }
+
+        return response()->json(['data' => $permissions->map(fn (Permission $p): array => [
+            'id' => $p->id,
+            'key' => $p->{$column},
+            'slug' => $p->{$column},
+            'name' => $p->name,
+            'name_ar' => $p->name_ar,
+            'module' => TenantModuleAccess::moduleOf((string) $p->{$column}),
+        ])->values()]);
+    }
+
 // public function roles(Request $request) { abort_unless($this->canManage($request), 403); return response()->json(['data'=>Role::with(['permissions', 'tenant'])->whereRaw("lower(name) not in ('admin', 'administrator', 'super admin', 'super administrator')")->orderBy('tenant_id')->orderBy('name')->get()]); }
    
 public function roles(Request $request)
@@ -146,7 +173,7 @@ public function roles(Request $request)
             'key' => $permission->{$column},
             'name' => $permission->name,
             'name_ar' => $permission->name_ar,
-            'module' => $permission->module ?? 'general',
+            'module' => TenantModuleAccess::moduleOf((string) $permission->{$column}),
         ])->values();
 
         $role = $user->role ?? null;

@@ -60,7 +60,7 @@ class AgriAccountingPostingTest extends TestCase
             'paid_amount' => 0,
             'status' => 'pending',
         ]);
-        app(AgriInvestmentService::class)->payInstallment($contract->id, $installment->id, 50);
+        app(AgriInvestmentService::class)->payInstallment($contract->id, $installment->id, 50, ['method' => 'cash', 'receipt_number' => 'R-1']);
 
         $this->assertEquals(70, $treasury->fresh()->balance);
 

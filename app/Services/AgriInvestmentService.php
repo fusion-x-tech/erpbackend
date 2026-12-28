@@ -10,6 +10,7 @@ use App\Models\AgriContractService;
 use App\Models\AgriInstallment;
 use App\Models\AgriInstallmentPayment;
 use App\Models\AgriLocation;
+use App\Models\AgriRefundInstallment;
 use App\Models\Treasury;
 use App\Support\AgriPayment;
 use Carbon\Carbon;
@@ -26,10 +27,12 @@ class AgriInvestmentService
     ];
 
     private const EPS = 0.0005;
+    private const REOWED_NOTE = 'قسط مقابل مبلغ مسترد للعميل';
 
-    private const RELATIONS = [
+    public const RELATIONS = [
         'customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location',
-        'plots.crops.product', 'services.service', 'installments.payments', 'refunds.treasury',
+        'plots.crops.product', 'services.service', 'installments.payments.createdByActor',
+        'refunds.treasury', 'refunds.createdByActor', 'refundInstallments',
     ];
 
     public function __construct(
@@ -187,7 +190,7 @@ class AgriInvestmentService
             $seen["$locationId|$number"] = true;
 
             $active = AgriContractPlot::where('agri_location_id', $locationId)
-                ->whereHas('contract', fn ($q) => $q->where('status', 'active'));
+                ->whereHas('contract', fn ($q) => $q->withoutGlobalScope('branch')->where('status', 'active'));
             if ((clone $active)->where('plot_number', $number)->exists()) {
                 throw new RuntimeException("قطعة رقم {$number} محجوزة بالفعل");
             }
@@ -234,34 +237,49 @@ class AgriInvestmentService
             if (count($custom) !== $count) {
                 throw new RuntimeException("عدد الأقساط يجب أن يكون {$count}");
             }
-            $previous = $start->toDateString();
-            foreach ($custom as $row) {
-                $date = Carbon::parse($row['due_date'])->toDateString();
-                $amount = round((float) $row['amount'], 2);
-                if ($amount <= 0 || $date < $previous) {
-                    throw new RuntimeException('راجع جدول الأقساط: القيم أكبر من صفر والتواريخ بالترتيب');
-                }
-                $previous = $date;
-                $plan['rows'][] = ['due_date' => $date, 'amount' => $amount];
-            }
-            if (abs(array_sum(array_column($plan['rows'], 'amount')) - $remaining) > 0.005) {
-                throw new RuntimeException("مجموع الأقساط يجب أن يساوي {$remaining}");
-            }
+            $plan['rows'] = $this->customRows($custom, $remaining, $start->toDateString());
             return $plan;
         }
 
-        $cents = (int) round($remaining * 100);
-        if ($cents < $count) {
+        $plan['rows'] = $this->splitRows($remaining, $count, $first, $cfg['months']);
+        return $plan;
+    }
+
+    /** جدول كتبه المستخدم: القيم موجبة، التواريخ بالترتيب، والمجموع مظبوط */
+    private function customRows(array $custom, float $total, string $notBefore): array
+    {
+        $rows = [];
+        foreach ($custom as $row) {
+            $date = Carbon::parse($row['due_date'])->toDateString();
+            $amount = round((float) $row['amount'], 2);
+            if ($amount <= 0 || $date < $notBefore) {
+                throw new RuntimeException('راجع جدول الأقساط: القيم أكبر من صفر والتواريخ بالترتيب');
+            }
+            $notBefore = $date;
+            $rows[] = ['due_date' => $date, 'amount' => $amount];
+        }
+        if (abs(array_sum(array_column($rows, 'amount')) - $total) > 0.005) {
+            throw new RuntimeException("مجموع الأقساط يجب أن يساوي {$total}");
+        }
+        return $rows;
+    }
+
+    /** تقسيم متساوي بالقرش، وآخر قسط ياخد الفرق */
+    private function splitRows(float $total, int $count, Carbon $first, int $months): array
+    {
+        $cents = (int) round($total * 100);
+        if ($count < 1 || $cents < $count) {
             throw new RuntimeException('المبلغ المتبقي أصغر من أن يقسم على هذا العدد');
         }
         $base = intdiv($cents, $count);
+        $rows = [];
         for ($i = 0; $i < $count; $i++) {
-            $plan['rows'][] = [
-                'due_date' => $first->copy()->addMonthsNoOverflow($i * $cfg['months'])->toDateString(),
+            $rows[] = [
+                'due_date' => $first->copy()->addMonthsNoOverflow($i * $months)->toDateString(),
                 'amount' => ($i === $count - 1 ? $cents - $base * ($count - 1) : $base) / 100,
             ];
         }
-        return $plan;
+        return $rows;
     }
 
     public function cancel(int $id): AgriContract
@@ -275,66 +293,199 @@ class AgriInvestmentService
                 throw new RuntimeException('لا يمكن إلغاء العقد قبل رد جميع المبالغ المحصلة للعميل');
             }
             $this->accounting->reverseContract($contract);
-            $contract->update(['status' => 'cancelled']);
+            $contract->update(['status' => 'cancelled', 'refund_closes_contract' => false]);
             $contract->installments()->where('status', '!=', 'cancelled')->update(['status' => 'cancelled']);
             return $contract->fresh(self::RELATIONS);
         });
     }
 
-    public function refund(int $contractId, float $amount, ?string $notes = null, ?int $createdBy = null): AgriContract
+    /** رد مبلغ مرة واحدة بدون خطة */
+    public function refund(int $contractId, float $amount, ?string $notes = null, ?int $createdBy = null, array $payment = []): AgriContract
     {
-        return DB::transaction(function () use ($contractId, $amount, $notes, $createdBy) {
-            $contract = AgriContract::lockForUpdate()->findOrFail($contractId);
-            if ($contract->status !== 'active' || !$contract->treasury_id) {
-                throw new RuntimeException('لا يمكن رد مبلغ لهذا العقد');
+        return DB::transaction(function () use ($contractId, $amount, $notes, $createdBy, $payment) {
+            $contract = $this->lockRefundable($contractId);
+            $available = round($this->refundable($contract) - $this->plannedRefund($contract), 2);
+            $amount = round($amount, 2);
+            if ($amount <= 0 || $amount > $available) {
+                throw new RuntimeException("قيمة الرد يجب ألا تتجاوز {$available}");
+            }
+            $this->disburse($contract, $amount, $payment, $notes, $createdBy);
+
+            return $contract->fresh(self::RELATIONS);
+        });
+    }
+
+    /**
+     * خطة استرجاع بالأقساط. لو closes_contract مفعلة: التحصيل بيقف على العقد،
+     * وأول ما آخر قسط يتصرف العقد بيتلغي والأرض بترجع متاحة.
+     */
+    public function createRefundPlan(int $contractId, array $data): AgriContract
+    {
+        return DB::transaction(function () use ($contractId, $data) {
+            $contract = $this->lockRefundable($contractId);
+            if ($this->plannedRefund($contract) > 0) {
+                throw new RuntimeException('فيه خطة استرجاع مفتوحة على العقد');
+            }
+
+            $refundable = $this->refundable($contract);
+            $total = round((float) $data['amount'], 2);
+            if ($total <= 0 || $total > $refundable) {
+                throw new RuntimeException("قيمة الاسترجاع يجب ألا تتجاوز {$refundable}");
+            }
+            $closes = (bool) ($data['closes_contract'] ?? false);
+            if ($closes && $refundable - $total > 0.005) {
+                throw new RuntimeException("إنهاء العقد يتطلب استرجاع المبلغ المحصل بالكامل ({$refundable})");
+            }
+
+            if (!empty($data['schedule'])) {
+                $rows = $this->customRows($data['schedule'], $total, '1970-01-01');
+            } else {
+                $months = self::FREQUENCIES[$data['frequency'] ?? 'monthly']['months'] ?? 1;
+                $first = Carbon::parse($data['first_due_date'] ?? now())->startOfDay();
+                $rows = $this->splitRows($total, (int) ($data['count'] ?? 1), $first, $months);
+            }
+
+            $sequence = (int) $contract->refundInstallments()->max('sequence');
+            foreach ($rows as $row) {
+                AgriRefundInstallment::create($row + [
+                    'agri_contract_id' => $contract->id, 'sequence' => ++$sequence, 'paid_amount' => 0, 'status' => 'pending',
+                ]);
+            }
+            $contract->update(['refund_closes_contract' => $closes, 'refund_reason' => $data['reason'] ?? null]);
+
+            return $contract->fresh(self::RELATIONS);
+        });
+    }
+
+    /** صرف قسط استرجاع للعميل، كامل أو جزء منه */
+    public function payRefundInstallment(int $contractId, int $rowId, float $amount, array $payment, ?string $notes = null, ?int $createdBy = null): AgriContract
+    {
+        return DB::transaction(function () use ($contractId, $rowId, $amount, $payment, $notes, $createdBy) {
+            $contract = $this->lockRefundable($contractId);
+            $row = $contract->refundInstallments()->whereKey($rowId)->lockForUpdate()->firstOrFail();
+            if (!in_array($row->status, AgriRefundInstallment::OPEN, true)) {
+                throw new RuntimeException('قسط الاسترجاع ده مقفول');
             }
             $amount = round($amount, 2);
-            $refundable = round((float) $contract->paid_amount - (float) $contract->refunds()->sum('amount'), 2);
-            if ($amount <= 0 || $amount > $refundable) {
-                throw new RuntimeException("قيمة الرد يجب ألا تتجاوز {$refundable}");
-            }
-            $treasury = Treasury::lockForUpdate()->findOrFail($contract->treasury_id);
-            $this->ledger->initializeTreasuryAccount($treasury);
-            if ((float) $treasury->balance + 0.005 < $amount) {
-                throw new RuntimeException('رصيد الخزنة لا يكفي');
+            if ($amount <= 0 || $amount > $row->remaining()) {
+                throw new RuntimeException('قيمة الصرف يجب أن تكون بين صفر والمتبقي على القسط');
             }
 
-            $refund = AgriContractRefund::create([
-                'agri_contract_id' => $contract->id, 'treasury_id' => $treasury->id, 'amount' => $amount,
-                'refunded_at' => now(), 'notes' => $notes, 'created_by' => $createdBy,
-            ]);
-            $treasury->decrement('balance', $amount);
-            $refund->setRelation('contract', $contract->loadMissing('customer'));
-            $refund->setRelation('treasury', $treasury);
-            $this->accounting->postRefund($refund);
+            $this->disburse($contract, $amount, $payment, $notes, $createdBy, $row);
 
-            $left = $amount;
-            $paidRows = AgriInstallment::where('agri_contract_id', $contract->id)
-                ->where('paid_amount', '>', 0)->orderByDesc('sequence')->lockForUpdate()->get();
-            foreach ($paidRows as $row) {
-                if ($left <= 0.005) {
-                    break;
-                }
-                $reverse = min($left, (float) $row->paid_amount);
-                $row->paid_amount = round((float) $row->paid_amount - $reverse, 2);
-                $left = round($left - $reverse, 2);
-                $row->status = $row->paid_amount > 0 ? 'partial' : 'pending';
-                if ($row->paid_amount <= 0) {
-                    $row->paid_at = null;
-                }
-                $row->save();
-            }
+            $row->paid_amount = round((float) $row->paid_amount + $amount, 2);
+            $done = $row->remaining() <= 0.005;
+            $row->status = $done ? 'paid' : 'partial';
+            $row->paid_at = $done ? now() : null;
+            $row->save();
 
-            // الباقي من المقدم: يرجع كقسط مستحق على نفس الخطة
-            $servicesPart = min($left, (float) $contract->services_down_amount);
-            foreach (['services' => $servicesPart, 'crops' => round($left - $servicesPart, 2)] as $type => $value) {
-                if ($value > 0.005) {
-                    $this->addExtension($contract, $type, $value, now()->addMonth()->toDateString(), 'قسط مقابل مبلغ مسترد للعميل');
-                }
+            if ($contract->refund_closes_contract && $this->plannedRefund($contract) <= 0.005) {
+                return $this->cancel($contract->id);
             }
 
             return $contract->fresh(self::RELATIONS);
         });
+    }
+
+    /** إيقاف الخطة: اللي اتصرف بيفضل مسجل، والباقي بيتلغي والعقد يرجع طبيعي */
+    public function cancelRefundPlan(int $contractId): AgriContract
+    {
+        return DB::transaction(function () use ($contractId) {
+            $contract = $this->lockRefundable($contractId);
+            $open = $contract->refundInstallments()->whereIn('status', AgriRefundInstallment::OPEN)->lockForUpdate()->get();
+            if ($open->isEmpty()) {
+                throw new RuntimeException('مفيش خطة استرجاع مفتوحة');
+            }
+            foreach ($open as $row) {
+                $paid = (float) $row->paid_amount;
+                $row->update($paid > 0 ? ['amount' => $paid, 'status' => 'paid', 'paid_at' => now()] : ['status' => 'cancelled']);
+            }
+            $contract->update(['refund_closes_contract' => false]);
+
+            return $contract->fresh(self::RELATIONS);
+        });
+    }
+
+    private function lockRefundable(int $contractId): AgriContract
+    {
+        $contract = AgriContract::lockForUpdate()->findOrFail($contractId);
+        if ($contract->status !== 'active' || !$contract->treasury_id) {
+            throw new RuntimeException('لا يمكن رد مبلغ لهذا العقد');
+        }
+        return $contract;
+    }
+
+    /** المحصل اللي لسه مارجعش للعميل */
+    private function refundable(AgriContract $contract): float
+    {
+        return round((float) $contract->paid_amount - (float) $contract->refunds()->sum('amount'), 2);
+    }
+
+    private function plannedRefund(AgriContract $contract): float
+    {
+        $open = $contract->refundInstallments()->whereIn('status', AgriRefundInstallment::OPEN);
+        return round((float) (clone $open)->sum('amount') - (float) $open->sum('paid_amount'), 2);
+    }
+
+    /** خروج الفلوس من الخزنة + القيد + رجوع المبلغ كمديونية على أقساط العميل */
+    private function disburse(AgriContract $contract, float $amount, array $payment, ?string $notes, ?int $createdBy, ?AgriRefundInstallment $row = null): void
+    {
+        $receipt = trim((string) ($payment['receipt_number'] ?? ''));
+        if ($receipt === '') {
+            $receipt = sprintf('%s-R%02d', $contract->contract_number, $contract->refunds()->withTrashed()->count() + 1);
+        } elseif (AgriContractRefund::where('receipt_number', $receipt)->exists()) {
+            throw new RuntimeException("رقم سند الصرف {$receipt} مستخدم قبل كده");
+        }
+        $details = AgriPayment::details(['receipt_number' => $receipt] + $payment, $amount);
+        $method = $details['method'];
+        unset($details['method']);
+
+        $treasury = Treasury::lockForUpdate()->findOrFail($contract->treasury_id);
+        $this->ledger->initializeTreasuryAccount($treasury);
+        if ((float) $treasury->balance + 0.005 < $amount) {
+            throw new RuntimeException('رصيد الخزنة لا يكفي');
+        }
+
+        $refund = AgriContractRefund::create($details + [
+            'agri_contract_id' => $contract->id, 'agri_refund_installment_id' => $row?->id, 'treasury_id' => $treasury->id,
+            'payment_method' => $method, 'amount' => $amount, 'refunded_at' => now(), 'notes' => $notes, 'created_by' => $createdBy,
+        ]);
+        $treasury->decrement('balance', $amount);
+        $refund->setRelation('contract', $contract->loadMissing('customer'));
+        $refund->setRelation('treasury', $treasury);
+        $this->accounting->postRefund($refund);
+
+        $left = $amount;
+        $paidRows = AgriInstallment::where('agri_contract_id', $contract->id)
+            ->where('paid_amount', '>', 0)->orderByDesc('sequence')->lockForUpdate()->get();
+        foreach ($paidRows as $paid) {
+            if ($left <= 0.005) {
+                break;
+            }
+            $reverse = min($left, (float) $paid->paid_amount);
+            $paid->paid_amount = round((float) $paid->paid_amount - $reverse, 2);
+            $left = round($left - $reverse, 2);
+            $paid->status = $paid->paid_amount > 0 ? 'partial' : 'pending';
+            if ($paid->paid_amount <= 0) {
+                $paid->paid_at = null;
+            }
+            $paid->save();
+        }
+
+        // الباقي خارج من المقدم: يرجع كقسط مستحق على نفس الخطة
+        $reowed = (float) AgriInstallment::where('agri_contract_id', $contract->id)
+            ->where('type', 'services')->where('note', self::REOWED_NOTE)->sum('amount');
+        $servicesPart = min($left, max(0, round((float) $contract->services_down_amount - $reowed, 2)));
+        foreach (['services' => $servicesPart, 'crops' => round($left - $servicesPart, 2)] as $type => $value) {
+            if ($value <= 0.005) {
+                continue;
+            }
+            $existing = AgriInstallment::where('agri_contract_id', $contract->id)->where('type', $type)
+                ->where('note', self::REOWED_NOTE)->where('status', 'pending')->first();
+            $existing
+                ? $existing->update(['amount' => round((float) $existing->amount + $value, 2)])
+                : $this->addExtension($contract, $type, $value, now()->addMonth()->toDateString(), self::REOWED_NOTE);
+        }
     }
 
     /** تحصيل على قسط. طريقة "آجل" = تأجيل بموعد جديد بدون تحصيل. */
@@ -344,6 +495,9 @@ class AgriInvestmentService
             $contract = AgriContract::lockForUpdate()->findOrFail($contractId);
             if ($contract->status !== 'active') {
                 throw new RuntimeException('العقد غير نشط');
+            }
+            if ($contract->refund_closes_contract) {
+                throw new RuntimeException('العقد في مرحلة الاسترجاع، والتحصيل موقوف عليه');
             }
             $row = AgriInstallment::where('agri_contract_id', $contract->id)
                 ->whereKey($installmentId)->lockForUpdate()->firstOrFail();
@@ -458,9 +612,25 @@ class AgriInvestmentService
         ]);
     }
 
+    /** ترقيم مستقل لكل شركة. قفل صف الشركة بيمنع عقدين ياخدوا نفس الرقم في نفس اللحظة */
     private function nextNumber(): string
     {
-        $count = AgriContract::withTrashed()->count() + 1;
-        return 'AGRI-' . now()->format('Y') . '-' . str_pad((string) $count, 5, '0', STR_PAD_LEFT);
+        $user = auth()->user();
+        $tenantId = $user?->tenant_id
+            ?: (app()->bound('currentTenantId') ? app('currentTenantId') : (($user?->super_admin ?? false) ? request()->input('tenant_id') : null));
+        if ($tenantId) {
+            DB::table('tenants')->where('id', $tenantId)->lockForUpdate()->value('id');
+        }
+
+        $prefix = 'AGRI-' . now()->format('Y') . '-';
+        // Every branch and soft-deleted contracts count: their numbers are taken.
+        $last = AgriContract::withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)
+            ->where('contract_number', 'like', $prefix . '%')
+            ->orderByRaw('LENGTH(contract_number) DESC')->orderByDesc('contract_number')
+            ->value('contract_number');
+        $next = $last ? (int) substr($last, strlen($prefix)) + 1 : 1;
+
+        return $prefix . str_pad((string) $next, 5, '0', STR_PAD_LEFT);
     }
 }

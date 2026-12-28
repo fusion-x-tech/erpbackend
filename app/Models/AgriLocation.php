@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
+
 class AgriLocation extends BaseModel
 {
     protected $guarded = ['id'];
@@ -10,6 +12,20 @@ class AgriLocation extends BaseModel
         'active' => 'boolean',
         'total_feddan' => 'decimal:3',
     ];
+
+    protected static function booted(): void
+    {
+        parent::booted();
+        // أرض من غير فرع تبقى مشتركة لكل فروع الشركة
+        static::addGlobalScope('branch', function (Builder $builder): void {
+            $user = auth()->user();
+            $branchId = $user?->branch_id ?: (app()->bound('currentBranchId') ? app('currentBranchId') : null);
+            if ($user && !static::userHasAllBranchAccess($user) && $branchId) {
+                $column = $builder->getModel()->qualifyColumn('branch_id');
+                $builder->where(fn (Builder $q) => $q->where($column, (int) $branchId)->orWhereNull($column));
+            }
+        });
+    }
 
     public function branch()
     {
@@ -21,12 +37,16 @@ class AgriLocation extends BaseModel
         return $this->hasMany(AgriContractPlot::class, 'agri_location_id');
     }
 
+    /** Plots held by active contracts of any branch: land booked elsewhere is still booked. */
+    public function activePlots()
+    {
+        return $this->plots()->whereHas('contract', fn ($q) => $q->withoutGlobalScope('branch')->where('status', 'active'));
+    }
+
     /** Feddans reserved by active (non-cancelled) contracts. */
     public function usedFeddan(): float
     {
-        return (float) $this->plots()
-            ->whereHas('contract', fn ($q) => $q->where('status', 'active'))
-            ->sum('feddan');
+        return (float) $this->activePlots()->sum('feddan');
     }
 
     public function availableFeddan(): float

@@ -7,6 +7,7 @@ use App\Models\Employee;
 use App\Models\Tenant;
 use App\Models\TenantModule;
 use App\Services\TenantDefaultsProvisioner;
+use App\Support\TenantModuleAccess;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -327,19 +328,7 @@ if (!empty($data['admin_email'])) {
             return response()->json(['data' => self::MODULES]);
         }
         $tenant = $user->tenant_id ? Tenant::withoutGlobalScopes()->find($user->tenant_id) : null;
-        $activityModules = self::ACTIVITY_MODULES[$tenant?->business_type ?? 'general'] ?? [];
-        $configured = TenantModule::query()
-            ->where('tenant_id', $user->tenant_id)
-            ->pluck('is_enabled', 'module_key');
-        return response()->json([
-            'data' => collect(self::MODULES)
-                ->filter(function (string $key) use ($configured, $activityModules): bool {
-                    if (in_array($key, ['manufacturing', 'manufacturing_setup', 'projects'], true)
-                        && !in_array($key, $activityModules, true)) return false;
-                    return !array_key_exists($key, $configured->all()) || (bool) $configured[$key];
-                })
-                ->values(),
-        ]);
+        return response()->json(['data' => TenantModuleAccess::enabled($tenant, self::MODULES)]);
     }
 
 private function createDefaultRolesForTenant(Tenant $tenant): array

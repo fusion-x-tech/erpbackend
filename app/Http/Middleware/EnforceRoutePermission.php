@@ -12,6 +12,10 @@ use Symfony\Component\HttpFoundation\Response;
 
 class EnforceRoutePermission
 {
+    private const AGRI_REFERENCE_LISTS = [
+        'customer/index', 'sales-representative/index', 'branch/index', 'treasury/index', 'currency/index', 'product/index',
+    ];
+
     public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user() ?: auth('sanctum')->user();
@@ -37,6 +41,10 @@ class EnforceRoutePermission
 
         $identifier = Permission::identifierColumn();
         $candidatePermissions = [$permission];
+        // شاشة العقود الزراعية محتاجة تقرا القوائم دي بس (عملاء، مناديب، خزن...)
+        if (in_array(preg_replace('#^api/#', '', trim($request->path(), '/')), self::AGRI_REFERENCE_LISTS, true)) {
+            $candidatePermissions[] = 'agri_investment.view';
+        }
         // POS and purchasing need read-only reference data. Do not grant
         // sales staff permission to create or edit currencies/taxes.
         if (in_array($permission, ['currency.view', 'tax.view'], true)) {
@@ -76,6 +84,16 @@ class EnforceRoutePermission
             return strtoupper($request->method()) === 'GET'
                 ? 'inventory.transfer_requests.view'
                 : 'inventory.transfer_requests.create';
+        }
+        if ($resource === 'agri') {
+            return 'agri_investment.' . match (true) {
+                in_array(strtoupper($request->method()), ['GET', 'HEAD'], true) => 'view',
+                ($segments[3] ?? '') === 'installments' => 'collect',
+                str_starts_with($segments[3] ?? '', 'refund') => 'refund',
+                ($segments[3] ?? '') === 'cancel', $request->isMethod('DELETE') => 'delete',
+                $request->isMethod('POST') => 'create',
+                default => 'update',
+            };
         }
         if ($resource === 'products' && ($segments[1] ?? '') === 'by-branch') {
             return 'inventory.view';

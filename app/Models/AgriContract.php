@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Traits\HasCreatorActor;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
@@ -24,6 +25,7 @@ class AgriContract extends BaseModel
         'grand_total' => 'decimal:2',
         'down_payment_info' => 'array',
         'services_payment_info' => 'array',
+        'refund_closes_contract' => 'boolean',
     ];
 
     public function customer(): BelongsTo { return $this->belongsTo(Customer::class); }
@@ -42,6 +44,22 @@ class AgriContract extends BaseModel
     public function installments(): HasMany
     {
         return $this->hasMany(AgriInstallment::class, 'agri_contract_id')->orderBy('sequence');
+    }
+
+    public function installmentPayments(): HasMany
+    {
+        return $this->hasMany(AgriInstallmentPayment::class, 'agri_contract_id');
+    }
+
+    public function refundInstallments(): HasMany
+    {
+        return $this->hasMany(AgriRefundInstallment::class, 'agri_contract_id')->orderBy('sequence');
+    }
+
+    /** عقود شغالة ومستنيين منها تحصيل (مش في طريقها للإلغاء) */
+    public function scopeCollectible(Builder $query): Builder
+    {
+        return $query->where($this->qualifyColumn('status'), 'active')->where($this->qualifyColumn('refund_closes_contract'), false);
     }
 
     public function refunds(): HasMany

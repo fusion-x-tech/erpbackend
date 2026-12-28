@@ -4,7 +4,7 @@ namespace App\Traits;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Facades\Schema;
+use App\Support\TableColumns;
 use App\Models\Tenant;
 use LogicException;
 
@@ -18,7 +18,7 @@ trait BelongsToTenant
     {
         static::addGlobalScope('tenant', function (Builder $builder): void {
             $model = $builder->getModel();
-            if (!Schema::hasColumn($model->getTable(), 'tenant_id')) return;
+            if (!TableColumns::has($model->getTable(), 'tenant_id')) return;
 
             $user = auth()->user();
             if (!$user || (bool) ($user->super_admin ?? false)) return;
@@ -30,7 +30,7 @@ trait BelongsToTenant
         });
         static::addGlobalScope('branch', function (Builder $builder): void {
             $model = $builder->getModel();
-            if (!Schema::hasColumn($model->getTable(), 'branch_id')) return;
+            if (!TableColumns::has($model->getTable(), 'branch_id')) return;
             $user = auth()->user();
             $branchId = $user?->branch_id ?: (app()->bound('currentBranchId') ? app('currentBranchId') : null);
             if ($user && !($user->super_admin ?? false) && $branchId) {
@@ -39,7 +39,7 @@ trait BelongsToTenant
         });
 
         static::creating(function (Model $model): void {
-            if (!Schema::hasColumn($model->getTable(), 'tenant_id') || $model->tenant_id) return;
+            if (!TableColumns::has($model->getTable(), 'tenant_id') || $model->tenant_id) return;
 
             $user = auth()->user();
             $tenantId = $user?->tenant_id ?: (app()->bound('currentTenantId') ? app('currentTenantId') : null);
@@ -59,7 +59,7 @@ trait BelongsToTenant
             }
         });
         static::creating(function (Model $model): void {
-            if (!Schema::hasColumn($model->getTable(), 'branch_id') || $model->branch_id) return;
+            if (!TableColumns::has($model->getTable(), 'branch_id') || $model->branch_id) return;
             $user = auth()->user();
             $branchId = $user?->branch_id ?: (app()->bound('currentBranchId') ? app('currentBranchId') : null);
             if ($user && !($user->super_admin ?? false) && $branchId) {

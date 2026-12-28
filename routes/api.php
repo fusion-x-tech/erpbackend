@@ -90,6 +90,8 @@ Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:agri_invest
     ->prefix('agri')
     ->group(function () {
         $agri = AgriInvestmentController::class;
+        Route::get('summary', [$agri, 'summary']);
+        Route::get('reports', [$agri, 'reports']);
         Route::get('settings', [$agri, 'settings']);
         Route::put('settings', [$agri, 'updateSettings']);
         Route::get('locations', [$agri, 'locations']);
@@ -105,6 +107,9 @@ Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:agri_invest
         Route::get('contracts/{contract}', [$agri, 'showContract']);
         Route::post('contracts/{contract}/cancel', [$agri, 'cancelContract']);
         Route::post('contracts/{contract}/refund', [$agri, 'refundContract']);
+        Route::post('contracts/{contract}/refund-plan', [$agri, 'storeRefundPlan']);
+        Route::post('contracts/{contract}/refund-plan/pay', [$agri, 'payRefundInstallment']);
+        Route::post('contracts/{contract}/refund-plan/cancel', [$agri, 'cancelRefundPlan']);
         Route::post('contracts/{contract}/installments/pay', [$agri, 'payInstallment']);
     });
 

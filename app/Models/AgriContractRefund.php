@@ -10,11 +10,17 @@ class AgriContractRefund extends BaseModel
     protected $casts = [
         'amount' => 'decimal:2',
         'refunded_at' => 'datetime',
+        'cheque_date' => 'date',
     ];
 
     public function contract()
     {
         return $this->belongsTo(AgriContract::class, 'agri_contract_id');
+    }
+
+    public function refundInstallment()
+    {
+        return $this->belongsTo(AgriRefundInstallment::class, 'agri_refund_installment_id');
     }
 
     public function treasury()
