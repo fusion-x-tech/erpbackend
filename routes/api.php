@@ -111,7 +111,9 @@ Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:agri_invest
         Route::post('contracts/{contract}/refund-plan/pay', [$agri, 'payRefundInstallment']);
         Route::post('contracts/{contract}/refund-plan/cancel', [$agri, 'cancelRefundPlan']);
         Route::post('contracts/{contract}/installments/pay', [$agri, 'payInstallment']);
-    });
+       
+        Route::post('contracts/{contract}/reschedule', [AgriInvestmentController::class, 'rescheduleContract']);
+        });
 
 Route::middleware(['auth:sanctum', 'resolve.tenant'])
     ->get('/user', function (Request $request) {

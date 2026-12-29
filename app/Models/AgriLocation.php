@@ -37,10 +37,17 @@ class AgriLocation extends BaseModel
         return $this->hasMany(AgriContractPlot::class, 'agri_location_id');
     }
 
-    /** Plots held by active contracts of any branch: land booked elsewhere is still booked. */
+    /** مخزن الأرض: قطع رجعت من العملاء ولسه متحجزتش تاني */
+    public function storedReturns()
+    {
+        return $this->hasMany(AgriLandReturn::class, 'agri_location_id')->where('status', 'in_store')->latest('id');
+    }
+
+    /** Plots held by active contracts of any branch: land booked elsewhere is still booked. Returned plots are free. */
     public function activePlots()
     {
-        return $this->plots()->whereHas('contract', fn ($q) => $q->withoutGlobalScope('branch')->where('status', 'active'));
+        return $this->plots()->whereNull('returned_at')
+            ->whereHas('contract', fn ($q) => $q->withoutGlobalScope('branch')->where('status', 'active'));
     }
 
     /** Feddans reserved by active (non-cancelled) contracts. */

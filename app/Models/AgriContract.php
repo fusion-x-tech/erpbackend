@@ -23,9 +23,12 @@ class AgriContract extends BaseModel
         'services_total' => 'decimal:2',
         'services_down_amount' => 'decimal:2',
         'grand_total' => 'decimal:2',
+        'returned_total' => 'decimal:2',
         'down_payment_info' => 'array',
         'services_payment_info' => 'array',
         'refund_closes_contract' => 'boolean',
+        // بيانات ارتجاع الأرض المفتوح، وnull لو مفيش
+        'land_return_info' => 'array',
     ];
 
     public function customer(): BelongsTo { return $this->belongsTo(Customer::class); }
@@ -60,6 +63,13 @@ class AgriContract extends BaseModel
     public function scopeCollectible(Builder $query): Builder
     {
         return $query->where($this->qualifyColumn('status'), 'active')->where($this->qualifyColumn('refund_closes_contract'), false);
+    }
+
+    public function landReturns(): HasMany
+    {
+        return $this->hasMany(AgriLandReturn::class, 'agri_contract_id')
+            ->latest('return_date')
+            ->latest('id');
     }
 
     public function refunds(): HasMany

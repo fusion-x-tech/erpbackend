@@ -16,6 +16,9 @@ use RuntimeException;
 
 class AgriAccountingPostingService
 {
+    /** حساب خصومات ارتجاع الأرض (جنب 4118 بتاع إيراد المحاصيل). غيّره من هنا لو الكود مستخدم عندك */
+    private const RETURN_DISCOUNT_CODE = '4119';
+
     public function __construct(
         private readonly AccountLedgerService $ledger,
         private readonly SubledgerPostingService $subledger,
@@ -120,10 +123,92 @@ class AgriAccountingPostingService
         );
     }
 
+    /**
+     * ارتجاع أرض: القيمة اللي نزلت من على العميل خصم.
+     * من ح/ خصومات ارتجاع الأرض، إلى ح/ ذمم العميل. الصرف نفسه بيتسجل لوحده في postRefund.
+     */
+    public function postLandReturn(AgriContract $contract, int $planNo, float $discount): ?JournalEntry
+    {
+        $contract->loadMissing('customer');
+        $account = $this->subledger->detailAccount(
+            'revenue',
+            self::RETURN_DISCOUNT_CODE,
+            'خصومات ارتجاع عقود الأراضي',
+            'Agricultural land return discounts',
+            '411',
+            'المبيعات',
+            'Sales',
+        );
+        if (!$account->account_type) {
+            $account->forceFill(['account_type' => 'revenue', 'normal_balance' => 'credit'])->save();
+        }
+        if ($account->is_header || $account->account_type !== 'revenue') {
+            throw new RuntimeException('حساب خصومات ارتجاع الأرض ' . self::RETURN_DISCOUNT_CODE . ' غير صالح');
+        }
+
+        return $this->post(
+            $this->landReturnKey($contract, $planNo),
+            $contract,
+            'agri_land_returned',
+            [
+                [$account, $discount, 0, 'خصم ارتجاع أرض على العميل ' . $contract->customer?->name],
+                [$this->subledger->customerAccount($contract->customer), 0, $discount, 'خصم من ذمم العميل عن أرض راجعة'],
+            ],
+            'AGRI-LR-' . $contract->id . '-' . $planNo,
+            null,
+            $contract->treasury_id,
+            $contract->branch_id,
+            'خصم ارتجاع أرض للعقد ' . $contract->contract_number,
+            'Land return discount for contract ' . $contract->contract_number,
+        );
+    }
+
+    public function reverseLandReturn(AgriContract $contract, int $planNo): ?JournalEntry
+    {
+        $key = $this->landReturnKey($contract, $planNo);
+
+        return $this->reverse(
+            $contract,
+            $key,
+            $key . ':reversal',
+            'agri_land_return_reversed',
+            'AGRI-LRX-' . $contract->id . '-' . $planNo,
+            'عكس خصم ارتجاع أرض للعقد ' . $contract->contract_number,
+            'Reverse land return discount for contract ' . $contract->contract_number,
+            'إيقاف ارتجاع الأرض',
+        );
+    }
+
+    private function landReturnKey(AgriContract $contract, int $planNo): string
+    {
+        return 'agri-contract:' . $contract->id . ':land-return:' . $planNo;
+    }
+
     public function reverseContract(AgriContract $contract): ?JournalEntry
     {
-        return DB::transaction(function () use ($contract) {
-            $eventKey = 'agri-contract:' . $contract->id . ':cancellation';
+        return $this->reverse(
+            $contract,
+            'agri-contract:' . $contract->id . ':accrual',
+            'agri-contract:' . $contract->id . ':cancellation',
+            'agri_contract_cancelled',
+            'AGRI-X-' . $contract->id,
+            'عكس إيراد عقد الاستثمار الزراعي ' . $contract->contract_number,
+            'Reverse agricultural investment contract ' . $contract->contract_number,
+            'إلغاء عقد الاستثمار الزراعي',
+        );
+    }
+
+    private function reverse(
+        AgriContract $contract,
+        string $originalKey,
+        string $eventKey,
+        string $event,
+        string $entryNumber,
+        string $descriptionAr,
+        string $descriptionEn,
+        string $reason,
+    ): ?JournalEntry {
+        return DB::transaction(function () use ($contract, $originalKey, $eventKey, $event, $entryNumber, $descriptionAr, $descriptionEn, $reason) {
             $existing = WorkflowTransaction::where('event_key', $eventKey)
                 ->whereNotNull('journal_entry_id')
                 ->first();
@@ -131,13 +216,13 @@ class AgriAccountingPostingService
                 return $existing->journalEntry;
             }
 
-            $accrualWorkflow = WorkflowTransaction::where('event_key', 'agri-contract:' . $contract->id . ':accrual')
+            $accrualWorkflow = WorkflowTransaction::where('event_key', $originalKey)
                 ->whereNotNull('journal_entry_id')
                 ->first();
             $accrual = $accrualWorkflow?->journalEntry;
 
             if (!$accrual || $accrual->status !== 'posted') {
-                WorkflowTransaction::capture($eventKey, $contract, 'agri_contract_cancelled', [
+                WorkflowTransaction::capture($eventKey, $contract, $event, [
                     'original_journal_entry_id' => $accrual?->id,
                 ], null, null, 'completed');
                 return null;
@@ -146,14 +231,14 @@ class AgriAccountingPostingService
             $accrual->load('lines');
             $reversal = JournalEntry::create([
                 'entry_date' => now()->toDateString(),
-                'entry_number' => 'AGRI-X-' . $contract->id,
-                'description_ar' => 'عكس إيراد عقد الاستثمار الزراعي ' . $contract->contract_number,
-                'description_en' => 'Reverse agricultural investment contract ' . $contract->contract_number,
+                'entry_number' => $entryNumber,
+                'description_ar' => $descriptionAr,
+                'description_en' => $descriptionEn,
                 'status' => 'posted',
                 'treasury_id' => $contract->treasury_id,
                 'branch_id' => $contract->branch_id,
                 'reversal_of_id' => $accrual->id,
-                'reversal_reason' => 'إلغاء عقد الاستثمار الزراعي',
+                'reversal_reason' => $reason,
                 'source_type' => AgriContract::class,
                 'source_id' => $contract->id,
                 'posted_by' => auth()->id(),
@@ -174,7 +259,7 @@ class AgriAccountingPostingService
 
             $accrual->update(['status' => 'cancelled']);
             $accrualWorkflow?->update(['status' => 'reversed']);
-            WorkflowTransaction::capture($eventKey, $contract, 'agri_contract_cancelled', [
+            WorkflowTransaction::capture($eventKey, $contract, $event, [
                 'original_journal_entry_id' => $accrual->id,
             ], $reversal->id, null, 'completed');
 
@@ -281,7 +366,7 @@ class AgriAccountingPostingService
             throw new RuntimeException('تعذر ترحيل قيد عقد غير متوازن');
         }
 
-        return DB::transaction(function () use ($eventKey, $contract, $event, $lines, $entryNumber, $date, $treasuryId, $branchId, $descriptionAr, $descriptionEn) {
+        return DB::transaction(function () use ($eventKey, $contract, $event, $lines, $entryNumber, $date, $treasuryId, $branchId, $descriptionAr, $descriptionEn, $debitTotal) {
             $existing = WorkflowTransaction::where('event_key', $eventKey)
                 ->whereNotNull('journal_entry_id')
                 ->first();
@@ -316,7 +401,7 @@ class AgriAccountingPostingService
             }
 
             WorkflowTransaction::capture($eventKey, $contract, $event, [
-                'amount' => round((float) $contract->grand_total, 2),
+                'amount' => round($debitTotal, 2),
             ], $journal->id, null, 'completed');
 
             return $journal;

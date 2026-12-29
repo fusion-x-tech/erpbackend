@@ -78,7 +78,7 @@ class AgriInvestmentController extends Controller
     {
         $locations = AgriLocation::query()
             ->when($request->filled('active'), fn ($q) => $q->where('active', $request->boolean('active')))
-            ->with(['branch', 'activePlots.contract' => fn ($q) => $q->withoutGlobalScope('branch')->with('customer')])
+            ->with(['branch', 'storedReturns.contract.customer', 'activePlots.contract' => fn ($q) => $q->withoutGlobalScope('branch')->with('customer')])
             ->orderBy('id')->get()
             ->map(fn (AgriLocation $l) => $this->locationArray($l));
 
@@ -125,7 +125,7 @@ class AgriInvestmentController extends Controller
 
     private function locationArray(AgriLocation $l): array
     {
-        $l->loadMissing(['branch', 'activePlots.contract' => fn ($q) => $q->withoutGlobalScope('branch')->with('customer')]);
+        $l->loadMissing(['branch', 'storedReturns.contract.customer', 'activePlots.contract' => fn ($q) => $q->withoutGlobalScope('branch')->with('customer')]);
         $used = (float) $l->activePlots->sum('feddan');
         return [
             'id' => $l->id,
@@ -146,6 +146,19 @@ class AgriInvestmentController extends Controller
                     'contract_number' => $p->contract?->contract_number,
                     'customer_id' => $p->contract?->customer_id,
                     'customer_name' => $p->contract?->customer?->name,
+                ])->values(),
+            // مخزن الأرض: القطع اللي رجعت من العملاء ومستنية حجز جديد
+            'returned_plots' => $l->storedReturns
+                ->map(fn ($r) => [
+                    'id' => $r->id,
+                    'plot_number' => $r->plot_number,
+                    'feddan' => (float) $r->feddan,
+                    'value' => (float) $r->value,
+                    'refund_amount' => (float) $r->refund_amount,
+                    'return_date' => $r->return_date?->toDateString(),
+                    'contract_id' => $r->agri_contract_id,
+                    'contract_number' => $r->contract?->contract_number,
+                    'customer_name' => $r->contract?->customer?->name,
                 ])->values(),
         ];
     }
@@ -313,6 +326,20 @@ class AgriInvestmentController extends Controller
         ));
     }
 
+    public function rescheduleContract(Request $request, AgriContract $contract)
+    {
+        $data = $request->validate([
+            'type' => ['required', Rule::in(['crops', 'services'])],
+            'frequency' => ['required', Rule::in(array_keys(AgriInvestmentService::FREQUENCIES))],
+            'reason' => 'nullable|string|max:150',
+            'schedule' => 'required|array|min:1|max:120',
+            'schedule.*.due_date' => 'required|date',
+            'schedule.*.amount' => 'required|numeric|gt:0',
+        ]);
+
+        return $this->respond(fn () => $this->service->reschedule($contract->id, $data));
+    }
+
     public function refundContract(Request $request, AgriContract $contract)
     {
         $data = $request->validate(['amount' => 'required|numeric|gt:0'] + $this->refundPaymentRules());
@@ -326,16 +353,21 @@ class AgriInvestmentController extends Controller
     public function storeRefundPlan(Request $request, AgriContract $contract)
     {
         $data = $request->validate([
-            'amount' => 'required|numeric|gt:0',
+            'amount' => 'required|numeric|min:0',
             'closes_contract' => 'required|boolean',
+            'plots' => 'nullable|array|max:200',
+            'plots.*.id' => 'required|integer|distinct',
+            'plots.*.feddan' => 'required|numeric|gt:0',
+            'plots.*.refund_amount' => 'required|numeric|min:0',
             'reason' => 'nullable|string|max:500',
-            'frequency' => ['required_without:schedule', Rule::in(array_keys(AgriInvestmentService::FREQUENCIES))],
-            'count' => 'required_without:schedule|integer|min:1|max:120',
+            'frequency' => ['nullable', Rule::in(array_keys(AgriInvestmentService::FREQUENCIES))],
+            'count' => 'nullable|integer|min:1|max:120',
             'first_due_date' => 'nullable|date',
-            'schedule' => 'nullable|array|min:1|max:120',
+            'schedule' => 'nullable|array|max:120',
             'schedule.*.due_date' => 'required|date',
             'schedule.*.amount' => 'required|numeric|gt:0',
         ]);
+        $data['created_by'] = $request->user()?->id;
 
         return $this->respond(fn () => $this->service->createRefundPlan($contract->id, $data), 201);
     }
@@ -398,7 +430,7 @@ class AgriInvestmentController extends Controller
             'net_paid_amount' => $net,
             'remaining_amount' => $this->customerRemaining($c, $net),
             'refund_plan' => $this->refundPlanArray($c),
-            'installments' => $c->installments->map(fn ($i) => [
+            'installments' => $c->installments->reject(fn ($i) => $this->replaced($c, $i))->values()->map(fn ($i) => [
                 'id' => $i->id,
                 'due_date' => $i->due_date?->toDateString(),
                 'promised_at' => $i->promised_at?->toDateString(),
@@ -410,24 +442,40 @@ class AgriInvestmentController extends Controller
         ];
     }
 
+    /** قسط اتلغى بسبب إعادة الجدولة */
+    private function replaced(AgriContract $c, $i): bool
+    {
+        return $i->status === 'cancelled'
+            && ($c->status === 'active' || str_starts_with((string) $i->note, AgriInvestmentService::RESCHEDULED_NOTE));
+    }
+
     /** عقد ملغي أو بيتقفل بالاسترجاع: مفيش حاجة مطلوبة من العميل */
     private function customerRemaining(AgriContract $c, float $net): float
     {
-        return $c->status === 'cancelled' || $c->refund_closes_contract ? 0 : round((float) $c->grand_total - $net, 2);
+        if ($c->status === 'cancelled' || $c->refund_closes_contract) {
+            return 0;
+        }
+        // ارتجاع أرض شغال: اللي لسه هيتصرف للعميل محسوب من دلوقتي
+        $pending = $c->land_return_info
+            ? (float) $c->refundInstallments->whereIn('status', AgriRefundInstallment::OPEN)->sum(fn ($r) => $r->remaining())
+            : 0;
+        return max(0, round((float) $c->grand_total - $net + $pending, 2));
     }
 
-    /** أقساط الاسترجاع اللي اتلغت من غير صرف مش جزء من الخطة */
+    /** آخر خطة استرجاع على العقد. الأقساط اللي اتلغت من غير صرف مش جزء منها */
     private function refundPlanArray(AgriContract $c): ?array
     {
         $rows = $c->refundInstallments->where('status', '!=', 'cancelled')->values();
         if ($rows->isEmpty()) {
             return null;
         }
+        $rows = $rows->where('plan_no', $rows->max('plan_no'))->values();
         $total = round((float) $rows->sum('amount'), 2);
         $paid = round((float) $rows->sum('paid_amount'), 2);
         return [
             'open' => $rows->contains(fn ($r) => in_array($r->status, AgriRefundInstallment::OPEN, true)),
             'closes_contract' => (bool) $c->refund_closes_contract,
+            'land' => (bool) $c->land_return_info,
             'reason' => $c->refund_reason,
             'total' => $total,
             'paid' => $paid,
@@ -451,6 +499,9 @@ class AgriInvestmentController extends Controller
         $collected = (float) $c->installments->sum(fn ($i) => $i->payments->sum('amount'));
         $net = round((float) $c->paid_amount - $refunded, 2);
         $date = fn ($d, $f = 'Y-m-d') => $d ? \Carbon\Carbon::parse($d)->format($f) : null;
+        $returns = $c->landReturns->where('status', '!=', 'cancelled')->values();
+        // قطع رجعت والعقد مكمّل من غيرها
+        $returnedPlots = $returns->filter(fn ($r) => !$r->closes_contract && !$r->crops)->pluck('agri_contract_plot_id')->all();
 
         return [
             'id' => $c->id,
@@ -469,8 +520,22 @@ class AgriInvestmentController extends Controller
             'crops_total' => (float) $c->crops_total,
             'services_total' => (float) $c->services_total,
             'grand_total' => (float) $c->grand_total,
+            'returned_total' => (float) $c->returned_total,
             'remaining_amount' => $this->customerRemaining($c, $net),
             'refund_plan' => $this->refundPlanArray($c),
+            'land_returns' => $returns->map(fn ($r) => [
+                'id' => $r->id,
+                'plan_no' => (int) $r->plan_no,
+                'location_name' => $r->location?->name,
+                'plot_number' => $r->plot_number,
+                'feddan' => (float) $r->feddan,
+                'value' => (float) $r->value,
+                'refund_amount' => (float) $r->refund_amount,
+                'discount' => (float) $r->discount,
+                'status' => $r->status,
+                'return_date' => $date($r->return_date),
+                'reason' => $r->reason,
+            ])->values(),
             'payment_frequency' => $c->payment_frequency,
             'duration_years' => (int) $c->duration_years,
             'first_due_date' => $date($c->first_due_date),
@@ -490,6 +555,7 @@ class AgriInvestmentController extends Controller
                 'location_name' => $p->location?->name,
                 'plot_number' => $p->plot_number,
                 'feddan' => (float) $p->feddan,
+                'returned' => in_array($p->id, $returnedPlots, false),
                 'crops' => $p->crops->map(fn ($cr) => [
                     'id' => $cr->id,
                     'product_id' => $cr->product_id,
@@ -522,7 +588,8 @@ class AgriInvestmentController extends Controller
                 'created_by' => $r->created_by,
                 'created_by_name' => $r->createdByActor?->name,
             ])->values(),
-            'installments' => $c->installments->map(fn ($i) => [
+            // القسط المستبدل بيفضل ظاهر بس لو عليه دفعات مسجلة
+            'installments' => $c->installments->reject(fn ($i) => $this->replaced($c, $i) && $i->payments->isEmpty())->values()->map(fn ($i) => [
                 'id' => $i->id,
                 'type' => $i->type,
                 'sequence' => $i->sequence,
