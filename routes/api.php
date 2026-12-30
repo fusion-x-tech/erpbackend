@@ -92,6 +92,7 @@ Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:agri_invest
         $agri = AgriInvestmentController::class;
         Route::get('summary', [$agri, 'summary']);
         Route::get('reports', [$agri, 'reports']);
+        Route::get('customers', [$agri, 'customers']);
         Route::get('settings', [$agri, 'settings']);
         Route::put('settings', [$agri, 'updateSettings']);
         Route::get('locations', [$agri, 'locations']);
@@ -2431,7 +2432,7 @@ Route::middleware([
     Route::get('journal-entries/{id}', [
         JournalEntryController::class,
         'show'
-    ]);
+    ])->whereNumber('id');
 
     Route::post('/journal-entries/index', [
         JournalEntryController::class,

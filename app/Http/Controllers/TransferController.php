@@ -6,6 +6,9 @@ use App\Helpers\JsonResponse;
 use App\Http\Requests\TransferRequest;
 use App\Http\Resources\TransferResource;
 use App\Models\Bank;
+use App\Models\AgriContract;
+use App\Models\AgriContractRefund;
+use App\Models\AgriInstallmentPayment;
 use App\Models\Transfer;
 use App\Models\Treasury;
 use App\Models\User;
@@ -80,7 +83,56 @@ class TransferController extends Controller
         }
     }
 
- 
+    /** حركة خزنة بنفس شكل TransferResource */
+    private function transactionRow(\App\Models\TreasuryTransaction $tx, Request $request, array $referenceLabels): array
+    {
+        $isIn = $tx->type === 'in';
+
+        // نبني Transfer مؤقت (مش بيتحفظ) عشان نستخدم نفس الـ Resource
+        $fake = new Transfer();
+        $fake->forceFill([
+            'id'               => 'tx-' . $tx->id,
+            'type'             => $isIn ? 'treasury_deposit' : 'treasury_withdraw',
+            'from_treasury_id' => $isIn ? null : $tx->treasury_id,
+            'to_treasury_id'   => $isIn ? $tx->treasury_id : null,
+            'from_bank_id'     => null,
+            'to_bank_id'       => null,
+            'amount'           => $tx->amount,
+            'currency'         => $tx->currency ?? null,
+            'notes'            => $tx->description,
+            'created_by'       => $tx->created_by,
+            'created_at'       => $tx->created_at,
+            'updated_at'       => $tx->updated_at,
+        ]);
+        $fake->setRelation('fromTreasury', $isIn ? null : $tx->treasury);
+        $fake->setRelation('toTreasury', $isIn ? $tx->treasury : null);
+        $fake->setRelation('fromBank', null);
+        $fake->setRelation('toBank', null);
+        $fake->setRelation('createdBy', $tx->createdBy);
+
+        $data = (new TransferResource($fake))->resolve($request);
+
+        $refNumber = null;
+        try {
+            $reference = $tx->reference;
+            $refNumber = $reference?->invoice_number
+                ?? $reference?->number
+                ?? $reference?->receipt_number
+                ?? $reference?->contract_number
+                ?? null;
+        } catch (\Throwable $e) {
+            $refNumber = null;
+        }
+
+        $data['source']          = 'treasury_transaction';
+        $data['reference_type']  = $tx->reference_type ? class_basename($tx->reference_type) : null;
+        $data['reference_id']    = $tx->reference_id;
+        $data['reference_label'] = $referenceLabels[$tx->reference_type] ?? null;
+        $data['reference_number'] = $refNumber;
+
+        return $data;
+    }
+
     public function treasuryMovements(Request $request)
     {
         try {
@@ -157,68 +209,35 @@ class TransferController extends Controller
             // ============================================================
             $referenceLabels = [
                 \App\Models\PurchaseInvoice::class => 'فاتورة مشتريات',
+                AgriContract::class => 'مقدم عقد زراعي',
+                AgriInstallmentPayment::class => 'تحصيل قسط زراعي',
+                AgriContractRefund::class => 'استرجاع لعميل زراعي',
             ];
 
             $items = [];
 
             foreach ($transfersQuery->get() as $row) {
-                $data = (new TransferResource($row))->resolve($request);
-                $data['source'] = 'transfer';
-
                 $items[] = [
                     'ts'   => optional($row->created_at)->getTimestamp() ?? 0,
                     'id'   => (int) $row->id,
-                    'data' => $data,
+                    'flow' => match ($row->type) {
+                        'treasury_deposit', 'bank_to_treasury' => 'in',
+                        'treasury_withdraw', 'treasury_to_bank' => 'out',
+                        default => null,
+                    },
+                    'amount' => (float) $row->amount,
+                    'data' => fn () => ['source' => 'transfer'] + (new TransferResource($row))->resolve($request),
                 ];
             }
 
             if ($includeTransactions) {
                 foreach ($txQuery->get() as $tx) {
-                    $isIn = $tx->type === 'in';
-
-                    // نبني Transfer مؤقت (مش بيتحفظ) عشان نستخدم نفس الـ Resource
-                    $fake = new Transfer();
-                    $fake->forceFill([
-                        'id'               => 'tx-' . $tx->id,
-                        'type'             => $isIn ? 'treasury_deposit' : 'treasury_withdraw',
-                        'from_treasury_id' => $isIn ? null : $tx->treasury_id,
-                        'to_treasury_id'   => $isIn ? $tx->treasury_id : null,
-                        'from_bank_id'     => null,
-                        'to_bank_id'       => null,
-                        'amount'           => $tx->amount,
-                        'currency'         => $tx->currency ?? null,
-                        'notes'            => $tx->description,
-                        'created_by'       => $tx->created_by,
-                        'created_at'       => $tx->created_at,
-                        'updated_at'       => $tx->updated_at,
-                    ]);
-                    $fake->setRelation('fromTreasury', $isIn ? null : $tx->treasury);
-                    $fake->setRelation('toTreasury', $isIn ? $tx->treasury : null);
-                    $fake->setRelation('fromBank', null);
-                    $fake->setRelation('toBank', null);
-                    $fake->setRelation('createdBy', $tx->createdBy);
-
-                    $data = (new TransferResource($fake))->resolve($request);
-
-                    $refNumber = null;
-                    try {
-                        $refNumber = $tx->reference?->invoice_number
-                            ?? $tx->reference?->number
-                            ?? null;
-                    } catch (\Throwable $e) {
-                        $refNumber = null;
-                    }
-
-                    $data['source']          = 'treasury_transaction';
-                    $data['reference_type']  = $tx->reference_type ? class_basename($tx->reference_type) : null;
-                    $data['reference_id']    = $tx->reference_id;
-                    $data['reference_label'] = $referenceLabels[$tx->reference_type] ?? null;
-                    $data['reference_number'] = $refNumber;
-
                     $items[] = [
                         'ts'   => optional($tx->created_at)->getTimestamp() ?? 0,
                         'id'   => (int) $tx->id,
-                        'data' => $data,
+                        'flow' => $tx->type,
+                        'amount' => (float) $tx->amount,
+                        'data' => fn () => $this->transactionRow($tx, $request, $referenceLabels),
                     ];
                 }
             }
@@ -231,16 +250,19 @@ class TransferController extends Controller
                 return $orderDir === 'asc' ? $cmp : -$cmp;
             });
 
-            $all = array_map(fn ($i) => $i['data'], $items);
+            // بيانات الصف (ومرجعه) بتتحمّل للصفحة المعروضة بس
+            $resolve = fn (array $rows) => array_map(fn ($i) => $i['data'](), $rows);
+            $flow = fn (string $type) => round(array_sum(array_column(array_filter($items, fn ($i) => $i['flow'] === $type), 'amount')), 2);
+            $summary = ['in' => $flow('in'), 'out' => $flow('out')];
 
             // ============================================================
             // 5) الـ Pagination
             // ============================================================
             if ($paginate) {
-                $total = count($all);
+                $total = count($items);
 
                 $paginator = new \Illuminate\Pagination\LengthAwarePaginator(
-                    array_slice($all, ($page - 1) * $perPage, $perPage),
+                    $resolve(array_slice($items, ($page - 1) * $perPage, $perPage)),
                     $total,
                     $perPage,
                     $page,
@@ -255,7 +277,7 @@ class TransferController extends Controller
                         'prev'  => $paginator->previousPageUrl(),
                         'next'  => $paginator->nextPageUrl(),
                     ],
-                    'meta' => [
+                    'meta' => $summary + [
                         'current_page' => $paginator->currentPage(),
                         'from'         => $paginator->firstItem(),
                         'last_page'    => $paginator->lastPage(),
@@ -269,7 +291,8 @@ class TransferController extends Controller
             }
 
             return response()->json([
-                'data'    => $all,
+                'data'    => $resolve($items),
+                'meta'    => $summary,
                 'result'  => 'Success',
                 'message' => 'Treasury movements fetched successfully',
                 'status'  => 200,

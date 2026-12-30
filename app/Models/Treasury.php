@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Relations\HasMany;
 class Treasury extends BaseModel
 {
     protected $guarded = ['id'];

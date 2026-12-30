@@ -44,6 +44,13 @@ class AgriInvestmentController extends Controller
         return response()->json(['data' => $this->reports->report($filters)]);
     }
 
+    /** العملاء ومطلوب من كل واحد إيه في شهر معين */
+    public function customers(Request $request)
+    {
+        $data = $request->validate(['month' => 'required|date_format:Y-m']);
+        return response()->json(['data' => $this->reports->customers($data['month'])]);
+    }
+
     // ---------- Settings ----------
     private function currentBusinessType(): string
     {

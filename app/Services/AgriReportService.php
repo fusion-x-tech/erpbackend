@@ -8,6 +8,7 @@ use App\Models\AgriContractRefund;
 use App\Models\AgriInstallment;
 use App\Models\AgriInstallmentPayment;
 use App\Models\AgriRefundInstallment;
+use App\Models\Customer;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
@@ -75,6 +76,111 @@ class AgriReportService
             'customer_name' => $row->contract?->customer?->name,
             'due_date' => $due?->toDateString(),
             'remaining' => $row->remaining(),
+        ];
+    }
+
+    // ---------- العملاء شهر بشهر ----------
+    /**
+     * صف لكل عميل: مطلوب منه كام في الشهر، دفع إيه، وفاضل إيه.
+     * كله بتاريخ الاستحقاق الفعلي (لو القسط متأجل يبقى بموعد التأجيل).
+     */
+    public function customers(string $month): array
+    {
+        $start = Carbon::createFromFormat('!Y-m', $month);
+        $from = $start->toDateString();
+        $to = $start->copy()->endOfMonth()->toDateString();
+        $today = now()->toDateString();
+        $due = self::DUE;
+        $left = '(agri_installments.amount - agri_installments.paid_amount)';
+        $sum = fn (string $when, string $what) => "COALESCE(SUM(CASE WHEN {$when} THEN {$what} ELSE 0 END), 0)";
+
+        $contracts = AgriContract::query()
+            ->with(['plots:id,agri_contract_id,agri_location_id', 'refundInstallments' => fn ($q) => $q->whereIn('status', AgriRefundInstallment::OPEN)])
+            ->withSum('refunds', 'amount')->withSum('installmentPayments', 'amount')
+            ->orderByDesc('id')->get();
+
+        $dues = AgriInstallment::query()->toBase()
+            ->whereIn('agri_contract_id', $contracts->where('status', 'active')->where('refund_closes_contract', false)->pluck('id'))
+            ->where('status', '!=', 'cancelled')
+            ->groupBy('agri_contract_id')
+            ->selectRaw("agri_contract_id,
+                {$sum("{$due} BETWEEN ? AND ?", '1')} AS month_count,
+                {$sum("{$due} BETWEEN ? AND ?", 'amount')} AS month_amount,
+                {$sum("{$due} BETWEEN ? AND ?", 'paid_amount')} AS month_paid,
+                {$sum("{$due} BETWEEN ? AND ? AND {$due} < ?", $left)} AS month_missed,
+                {$sum("{$due} < ? AND {$due} < ?", $left)} AS overdue_before,
+                {$sum("{$due} < ?", $left)} AS overdue,
+                SUM(CASE WHEN {$due} < ? AND {$left} > 0.005 THEN 1 ELSE 0 END) AS overdue_count,
+                MIN(CASE WHEN {$due} >= ? AND {$left} > 0.005 THEN {$due} END) AS next_due,
+                MIN(CASE WHEN {$left} > 0.005 THEN {$due} END) AS oldest_due,
+                MAX({$due}) AS last_due",
+                [$from, $to, $from, $to, $from, $to, $from, $to, $today, $from, $today, $today, $today, $today])
+            ->get()->keyBy('agri_contract_id');
+
+        $collected = AgriInstallmentPayment::query()->toBase()->whereIn('agri_contract_id', $contracts->pluck('id'))
+            ->whereBetween('paid_at', [$start, $start->copy()->endOfMonth()])
+            ->groupBy('agri_contract_id')->selectRaw('agri_contract_id, SUM(amount) AS total')->pluck('total', 'agri_contract_id');
+
+        $byCustomer = $contracts->groupBy('customer_id');
+        $rows = Customer::query()->orderBy('name')
+            ->get(['id', 'customer_code', 'name', 'phone', 'email', 'address', 'notes', 'active', 'branch_id', 'created_at'])
+            ->map(fn (Customer $c) => $this->customerRow($c, $byCustomer->get($c->id) ?? collect(), $dues, $collected, $month, $from, $to));
+
+        return ['month' => $month, 'today' => $today, 'customers' => $rows->values()];
+    }
+
+    private function customerRow(Customer $customer, Collection $contracts, Collection $dues, Collection $collected, string $month, string $from, string $to): array
+    {
+        $mine = $contracts->map(fn ($c) => $dues->get($c->id))->filter();
+        $total = fn (string $field) => round((float) $mine->sum($field), 2);
+        $active = $contracts->where('status', 'active');
+        $refunds = $active->flatMap->refundInstallments;
+        $net = fn ($c) => (float) $c->paid_amount - (float) $c->refunds_sum_amount;
+        $remaining = fn ($c) => $c->status !== 'active' || $c->refund_closes_contract ? 0.0 : max(0, round((float) $c->grand_total - $net($c)
+            + ($c->land_return_info ? $c->refundInstallments->sum(fn ($r) => $r->remaining()) : 0), 2));
+        // المقدم متسجل على العقد نفسه، فبيتحسب في شهر عمل العقد
+        $downs = $contracts->filter(fn ($c) => $c->created_at?->format('Y-m') === $month)
+            ->sum(fn ($c) => (float) $c->paid_amount - (float) $c->installment_payments_sum_amount);
+
+        return [
+            'id' => $customer->id,
+            'customer_code' => $customer->customer_code,
+            'name' => $customer->name,
+            'phone' => $customer->phone,
+            'email' => $customer->email,
+            'address' => $customer->address,
+            'notes' => $customer->notes,
+            'active' => $customer->active,
+            'created_at' => $customer->created_at?->toDateString(),
+            'contracts' => $contracts->map(fn ($c) => [
+                'id' => $c->id,
+                'contract_number' => $c->contract_number,
+                'state' => $c->status !== 'active' ? 'cancelled' : ($c->refundInstallments->isNotEmpty() ? 'refunding' : 'active'),
+                'grand_total' => (float) $c->grand_total,
+                'paid' => round($net($c), 2),
+                'remaining' => $remaining($c),
+                'overdue' => round((float) ($dues->get($c->id)?->overdue ?? 0), 2),
+                'next_due' => $dues->get($c->id)?->next_due,
+                'last_due' => $dues->get($c->id)?->last_due,
+            ])->values(),
+            'location_ids' => $contracts->flatMap->plots->pluck('agri_location_id')->unique()->values(),
+            'representative_ids' => $contracts->pluck('sales_representative_id')->filter()->unique()->values(),
+            'total' => round((float) $active->sum('grand_total'), 2),
+            'paid' => round($active->sum($net), 2),
+            'remaining' => round($active->sum($remaining), 2),
+            'month_count' => (int) $mine->sum('month_count'),
+            'month_amount' => $total('month_amount'),
+            'month_paid' => $total('month_paid'),
+            'month_remaining' => round($total('month_amount') - $total('month_paid'), 2),
+            'month_missed' => $total('month_missed'),
+            'month_collected' => round((float) $contracts->sum(fn ($c) => $collected->get($c->id, 0)) + $downs, 2),
+            'overdue_before' => $total('overdue_before'),
+            'overdue' => $total('overdue'),
+            'overdue_count' => (int) $mine->sum('overdue_count'),
+            'oldest_due' => $mine->pluck('oldest_due')->filter()->min(),
+            'next_due' => $mine->pluck('next_due')->filter()->min(),
+            'ends_this_month' => $mine->contains(fn ($d) => $d->last_due >= $from && $d->last_due <= $to),
+            'refund_due' => round($refunds->sum(fn ($r) => $r->remaining()), 2),
         ];
     }
 

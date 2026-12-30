@@ -9,6 +9,8 @@ use App\Models\AgriInstallmentPayment;
 use App\Models\Customer;
 use App\Models\JournalEntry;
 use App\Models\Treasury;
+use App\Models\TreasuryTransaction;
+use App\Models\User;
 use App\Models\WorkflowTransaction;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
@@ -296,7 +298,7 @@ class AgriAccountingPostingService
         $cash = $this->ledger->treasuryAccount($treasury);
         $receivable = $this->subledger->customerAccount($customer);
 
-        return DB::transaction(function () use ($eventKey, $source, $amount, $descriptionAr, $descriptionEn, $event, $refund, $treasury, $cash, $receivable) {
+        return DB::transaction(function () use ($eventKey, $source, $customer, $amount, $descriptionAr, $descriptionEn, $event, $refund, $treasury, $cash, $receivable) {
             $existing = WorkflowTransaction::where('event_key', $eventKey)
                 ->whereNotNull('journal_entry_id')
                 ->first();
@@ -330,6 +332,19 @@ class AgriAccountingPostingService
 
             $this->ledger->updateTotals($refund ? $receivable : $cash, $amount, 0);
             $this->ledger->updateTotals($refund ? $cash : $receivable, 0, $amount);
+
+            // نفس الحركة في شاشة حركات الخزنة: كل قيد تحصيل أو صرف قدامه حركة خزنة واحدة
+            TreasuryTransaction::create([
+                'treasury_id' => $treasury->id,
+                'branch_id' => $treasury->branch_id,
+                'reference_type' => $source::class,
+                'reference_id' => $source->getKey(),
+                'type' => $refund ? 'out' : 'in',
+                'amount' => $amount,
+                'description' => $descriptionAr . ' - ' . $customer->name,
+                'created_by' => auth()->user() instanceof User ? auth()->id() : null,
+                'created_by_type' => auth()->user()?->getMorphClass(),
+            ]);
 
             WorkflowTransaction::capture($eventKey, $source, $event, ['amount' => $amount], $journal->id, null, 'completed');
             return $journal;

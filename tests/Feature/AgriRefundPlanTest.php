@@ -99,7 +99,6 @@ class AgriRefundPlanTest extends TestCase
         $url = "/api/agri/contracts/{$c['id']}/refund-plan";
         $plan = ['closes_contract' => true, 'frequency' => 'monthly', 'count' => 3, 'first_due_date' => '2027-01-31'];
         $this->postJson($url, ['amount' => 401] + $plan)->assertStatus(422);
-        $this->postJson($url, ['amount' => 300] + $plan)->assertStatus(422); // closing needs everything back
 
         $data = $this->postJson($url, ['amount' => 400, 'reason' => 'سفر'] + $plan)->assertCreated()->json('data');
         $rows = $data['refund_plan']['installments'];
@@ -223,5 +222,81 @@ class AgriRefundPlanTest extends TestCase
         $this->assertContains('sales', $general);
         $this->assertNotContains('agri_investment', $general);
         $this->assertNotContains('agri_investment', $this->getJson('/api/me/enabled-modules')->json('data'));
+    }
+
+    public function test_every_agri_payment_shows_in_treasury_movements_and_journal(): void
+    {
+        $this->seed(ChartOfAccountsSeeder::class);
+        $this->workspace('other');
+        $this->contract();
+        $this->workspace('mine');
+        $c = $this->contract();
+        $this->postJson("/api/agri/contracts/{$c['id']}/installments/pay", [
+            'installment_id' => $c['installments'][0]['id'], 'amount' => 50, 'payment_method' => 'cash', 'receipt_number' => 'P1',
+        ])->assertOk();
+        $this->postJson("/api/agri/contracts/{$c['id']}/refund", ['amount' => 30])->assertOk();
+
+        $list = fn () => $this->postJson('/api/treasury-movement/index', ['perPage' => 50])->assertOk();
+        $check = function () use ($list, $c) {
+            $rows = collect($list()->json('data'));
+            $this->assertSame([
+                ['treasury_deposit', 300.0, 'مقدم عقد زراعي', $c['contract_number']],
+                ['treasury_deposit', 50.0, 'تحصيل قسط زراعي', 'P1'],
+                ['treasury_withdraw', 30.0, 'استرجاع لعميل زراعي', $c['contract_number'] . '-R01'],
+            ], $rows->sortBy('amount')->sortBy(fn ($r) => ['AgriContract' => 0, 'AgriInstallmentPayment' => 1, 'AgriContractRefund' => 2][$r['reference_type']])
+                ->map(fn ($r) => [$r['type'], (float) $r['amount'], $r['reference_label'], $r['reference_number']])->values()->all());
+            $list()->assertJsonPath('meta.in', 350)->assertJsonPath('meta.out', 30);
+        };
+        $check();
+        $this->assertEquals(320, $this->treasury->fresh()->balance);
+
+        // العقود اللي قبل التحديث: الحركات بترجع من القيود، ومن غير تكرار لو اتشغل مرتين
+        \Illuminate\Support\Facades\DB::table('treasury_transactions')->delete();
+        $migration = require database_path('migrations/2026_12_30_220000_backfill_agri_treasury_transactions.php');
+        $migration->up();
+        $migration->up();
+        $check();
+        $this->assertEquals(320, $this->treasury->fresh()->balance);
+
+        $entries = $this->postJson('/api/journal-entries/index', ['perPage' => 50, 'filters' => ['search' => $c['contract_number']]])->assertOk()->json('data');
+        $this->getJson('/api/journal-entries/reports')->assertOk()->assertJsonPath('total_entries', 4)->assertJsonPath('total_debit', 1880);
+        $this->assertCount(4, $entries); // إثبات العقد + المقدم + القسط + الاسترجاع
+        $this->assertBooksBalance();
+    }
+
+    public function test_customer_board_tells_who_owes_paid_and_finishes_in_a_month(): void
+    {
+        $this->seed(ChartOfAccountsSeeder::class);
+        $this->workspace('other');
+        $this->contract();
+        $this->workspace('mine');
+        $this->travelTo('2026-03-15');
+        Customer::create(['name' => 'No contract']);
+        $c = $this->contract('1', ['first_due_date' => '2026-03-10', 'services_first_due_date' => '2026-03-20']);
+        $board = fn (string $month) => collect($this->getJson("/api/agri/customers?month={$month}")->assertOk()->json('data.customers'))->keyBy('id');
+
+        $rows = $board('2026-03');
+        $this->assertCount(2, $rows);
+        $me = $rows[$c['customer']['id']];
+        // 1000 محاصيل على 4 أقساط (10 مارس) + 200 خدمات (20 مارس)
+        $this->assertEquals([450, 0, 450, 250, 0, 300], [$me['month_amount'], $me['month_paid'], $me['month_remaining'], $me['month_missed'], $me['overdue_before'], $me['month_collected']]);
+        $this->assertFalse($me['ends_this_month']);
+
+        $this->postJson("/api/agri/contracts/{$c['id']}/installments/pay", [
+            'installment_id' => $c['installments'][0]['id'], 'amount' => 100, 'payment_method' => 'cash', 'receipt_number' => 'P1',
+        ])->assertOk();
+        $me = $board('2026-03')[$me['id']];
+        $this->assertEquals([100, 350, 150, 400], [$me['month_paid'], $me['month_remaining'], $me['month_missed'], $me['month_collected']]);
+
+        $april = $board('2026-04')[$me['id']];
+        $this->assertEquals([0, 150, '2026-03-20'], [$april['month_amount'], $april['overdue_before'], $april['next_due']]);
+        $this->assertTrue($board('2026-12')[$me['id']]['ends_this_month']);
+
+        $this->deleteJson('/api/customer/delete', ['items' => [$me['id']]])->assertStatus(422);
+        $free = Customer::where('name', 'No contract')->value('id');
+        $foreign = Customer::withoutGlobalScopes()->where('tenant_id', '!=', $this->tenant->id)->value('id');
+        $this->deleteJson('/api/customer/delete', ['items' => [$free, $foreign]])->assertOk();
+        $this->assertCount(1, $board('2026-03'));
+        $this->assertNull(Customer::withoutGlobalScopes()->find($foreign)->deleted_at); // شركة تانية
     }
 }

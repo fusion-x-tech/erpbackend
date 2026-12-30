@@ -233,7 +233,20 @@ private function updateTreasuryFromEntry($entry)
             // =========================
 
             if (!empty($filters['entry_number'])) {
-                $query->where('journal_entries.id', 'like', '%' . $filters['entry_number'] . '%');
+                $query->where(function ($q) use ($filters) {
+                    $q->where('journal_entries.entry_number', 'like', '%' . $filters['entry_number'] . '%')
+                        ->orWhere('journal_entries.id', $filters['entry_number']);
+                });
+            }
+
+            // مربع البحث في شاشة القيود
+            if (!empty($filters['search'])) {
+                $query->where(function ($q) use ($filters) {
+                    foreach (['entry_number', 'description_ar', 'description_en', 'notes'] as $column) {
+                        $q->orWhere("journal_entries.{$column}", 'like', '%' . $filters['search'] . '%');
+                    }
+                    $q->orWhere('journal_entries.id', $filters['search']);
+                });
             }
 
             if (!empty($filters['status'])) {
@@ -335,17 +348,20 @@ private function updateTreasuryFromEntry($entry)
     /**
      * ✅ إحصائيات القيود اليومية والخزائن
      */
-    public function reports()
+    public function reports(Request $request)
     {
         try {
-            $totalEntries = JournalEntry::count();
-            $posted = JournalEntry::where('status', 'posted')->count();
-            $drafts = JournalEntry::where('status', 'draft')->count();
-            $cancelled = JournalEntry::where('status', 'cancelled')->count();
-            $paid = JournalEntry::where('status', 'paid')->count();
+            $entries = fn () => JournalEntry::query()
+                ->when($request->input('date_from'), fn ($q, $date) => $q->whereDate('entry_date', '>=', $date))
+                ->when($request->input('date_to'), fn ($q, $date) => $q->whereDate('entry_date', '<=', $date));
+            $totalEntries = $entries()->count();
+            $posted = $entries()->where('status', 'posted')->count();
+            $drafts = $entries()->where('status', 'draft')->count();
+            $cancelled = $entries()->where('status', 'cancelled')->count();
+            $paid = $entries()->where('status', 'paid')->count();
 
             // ✅ إحصائيات الخزينة
-            $treasuryStats = Treasury::select('id', 'name', 'name_ar', 'balance', 'is_main')
+            $treasuryStats = Treasury::query()
                 ->withCount(['journalEntries' => function ($q) {
                     $q->where('status', 'posted');
                 }])
@@ -362,8 +378,9 @@ private function updateTreasuryFromEntry($entry)
                 });
 
             // ✅ إجمالي المبالغ
-            $totalDebit = JournalEntry::sum('total_debit');
-            $totalCredit = JournalEntry::sum('total_credit');
+            $lines = DB::table('journal_entry_lines')->whereIn('journal_entry_id', $entries()->select('journal_entries.id'));
+            $totalDebit = (float) (clone $lines)->sum('debit');
+            $totalCredit = (float) $lines->sum('credit');
 
             return response()->json([
                 'total_entries' => $totalEntries,

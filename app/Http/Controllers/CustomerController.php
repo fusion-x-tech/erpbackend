@@ -7,6 +7,7 @@ use App\Http\Requests\CustomerRequest;
 use App\Http\Resources\CustomerResource;
 use App\Imports\CustomerImport;
 use App\Interfaces\CustomerRepositoryInterface;
+use App\Models\AgriContract;
 use App\Models\Customer;
 use App\Models\Branch;
 use Exception;
@@ -153,8 +154,16 @@ class CustomerController extends BaseController
     public function destroy(Request $request): ?\Illuminate\Http\JsonResponse
     {
         try {
-            $this->crudRepository->deleteRecords('customers', $request['items']);
+            $ids = $request->validate(['items' => 'required|array|min:1', 'items.*' => 'integer'])['items'];
+            // العملاء بتوع الشركة الحالية بس
+            $customers = Customer::query()->whereIn('id', $ids)->pluck('id');
+            if (AgriContract::query()->withoutGlobalScope('branch')->whereIn('customer_id', $customers)->where('status', 'active')->exists()) {
+                return response()->json(['message' => 'العميل عليه عقد شغال. اقفل العقد الأول وبعدين احذفه.'], 422);
+            }
+            $this->crudRepository->deleteRecords('customers', $customers->all());
             return JsonResponse::respondSuccess(trans(JsonResponse::MSG_DELETED_SUCCESSFULLY));
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
         } catch (Exception $e) {
             return JsonResponse::respondError($e->getMessage());
         }
