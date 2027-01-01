@@ -214,34 +214,61 @@ class AgriInvestmentController extends Controller
     }
 
     // ---------- Contracts ----------
-    public function contracts(Request $request)
-    {
-        // view=list: بيانات القائمة بس، والتفاصيل بتتحمل لما العقد يتفتح
-        $list = $request->input('view') === 'list';
-        $contracts = AgriContract::query()
-            ->with($list ? ['customer', 'installments', 'refundInstallments'] : self::RELATIONS)
-            ->withSum('refunds', 'amount')
-            ->when($request->status === 'refunding', fn ($q) => $q->where('status', 'active')
-                ->whereHas('refundInstallments', fn ($r) => $r->whereIn('status', AgriRefundInstallment::OPEN)))
-            ->when($request->filled('status') && $request->status !== 'refunding', fn ($q) => $q->where('status', $request->status))
-            ->when($request->filled('customer_id'), fn ($q) => $q->where('customer_id', $request->customer_id))
-            ->when($request->filled('search'), fn ($q) => $q->where(function ($w) use ($request) {
-                $w->where('contract_number', 'like', '%' . $request->search . '%')
-                  ->orWhereHas('customer', fn ($c) => $c->where('name', 'like', '%' . $request->search . '%'));
-            }))
-            ->latest('id')
-            ->paginate(min((int) $request->get('per_page', 15), 100));
+public function contracts(Request $request)
+{
+    // view=list: بيانات القائمة فقط، والتفاصيل تتحمل عند فتح العقد
+    $list = $request->input('view') === 'list';
 
-        return response()->json([
-            'data' => collect($contracts->items())->map(fn (AgriContract $c) => $list ? $this->listArray($c) : $this->contractArray($c))->values(),
-            'pagination' => [
-                'current_page' => $contracts->currentPage(),
-                'last_page' => $contracts->lastPage(),
-                'total' => $contracts->total(),
-                'per_page' => $contracts->perPage(),
-            ],
-        ]);
-    }
+    $contracts = AgriContract::query()
+        ->with($list
+            ? [
+                'customer',
+                'installments',
+                'refundInstallments',
+                'plots',
+                'landReturns',
+            ]
+            : self::RELATIONS
+        )
+        ->withSum('refunds', 'amount')
+        ->when($request->status === 'refunding', fn ($q) => $q
+            ->where('status', 'active')
+            ->whereHas('refundInstallments', fn ($r) =>
+                $r->whereIn('status', AgriRefundInstallment::OPEN)
+            )
+        )
+        ->when(
+            $request->filled('status') && $request->status !== 'refunding',
+            fn ($q) => $q->where('status', $request->status)
+        )
+        ->when(
+            $request->filled('customer_id'),
+            fn ($q) => $q->where('customer_id', $request->customer_id)
+        )
+        ->when($request->filled('search'), fn ($q) => $q->where(function ($w) use ($request) {
+            $w->where('contract_number', 'like', '%' . $request->search . '%')
+                ->orWhereHas('customer', fn ($c) =>
+                    $c->where('name', 'like', '%' . $request->search . '%')
+                );
+        }))
+        ->latest('id')
+        ->paginate(min((int) $request->get('per_page', 15), 100));
+
+    return response()->json([
+        'data' => collect($contracts->items())
+            ->map(fn (AgriContract $c) =>
+                $list ? $this->listArray($c) : $this->contractArray($c)
+            )
+            ->values(),
+
+        'pagination' => [
+            'current_page' => $contracts->currentPage(),
+            'last_page' => $contracts->lastPage(),
+            'total' => $contracts->total(),
+            'per_page' => $contracts->perPage(),
+        ],
+    ]);
+}
 
     public function storeContract(Request $request)
     {
@@ -424,20 +451,75 @@ class AgriInvestmentController extends Controller
         return response()->json(['data' => $this->contractArray($contract)], $status);
     }
 
-    private function listArray(AgriContract $c): array
-    {
-        $net = round((float) $c->paid_amount - (float) $c->refunds_sum_amount, 2);
-        return [
-            'id' => $c->id,
-            'contract_number' => $c->contract_number,
-            'customer' => $c->customer ? ['id' => $c->customer->id, 'name' => $c->customer->name, 'phone' => $c->customer->phone] : null,
-            'status' => $c->status,
-            'start_date' => $c->start_date?->toDateString(),
-            'grand_total' => (float) $c->grand_total,
-            'net_paid_amount' => $net,
-            'remaining_amount' => $this->customerRemaining($c, $net),
-            'refund_plan' => $this->refundPlanArray($c),
-            'installments' => $c->installments->reject(fn ($i) => $this->replaced($c, $i))->values()->map(fn ($i) => [
+private function listArray(AgriContract $c): array
+{
+    $net = round(
+        (float) $c->paid_amount - (float) $c->refunds_sum_amount,
+        2
+    );
+
+    // إجمالي مساحة الأرض في العقد
+    $landTotal = round(
+        (float) $c->plots->sum('feddan'),
+        3
+    );
+
+    // المساحة التي تم استرجاعها فعليًا، مع استبعاد الملغي والمحاصيل
+    $landReturned = round(
+        (float) $c->landReturns
+            ->filter(fn ($r) =>
+                $r->status !== 'cancelled'
+                && !$r->crops
+            )
+            ->sum('feddan'),
+        3
+    );
+
+    // منع ظهور مساحة مسترجعة أكبر من مساحة العقد
+    $landReturned = min($landReturned, $landTotal);
+
+    $landStatus = null;
+
+    if ($landTotal > 0) {
+        if ($landReturned <= 0) {
+            $landStatus = 'none';
+        } elseif ($landReturned >= $landTotal) {
+            $landStatus = 'full';
+        } else {
+            $landStatus = 'partial';
+        }
+    }
+
+    return [
+        'id' => $c->id,
+        'contract_number' => $c->contract_number,
+
+        'customer' => $c->customer
+            ? [
+                'id' => $c->customer->id,
+                'name' => $c->customer->name,
+                'phone' => $c->customer->phone,
+            ]
+            : null,
+
+        'status' => $c->status,
+        'start_date' => $c->start_date?->toDateString(),
+
+        'grand_total' => (float) $c->grand_total,
+        'net_paid_amount' => $net,
+        'remaining_amount' => $this->customerRemaining($c, $net),
+
+        // بيانات مساحة الأرض
+        'land_total_feddan' => $landTotal,
+        'land_returned_feddan' => $landReturned,
+        'land_status' => $landStatus,
+
+        'refund_plan' => $this->refundPlanArray($c),
+
+        'installments' => $c->installments
+            ->reject(fn ($i) => $this->replaced($c, $i))
+            ->values()
+            ->map(fn ($i) => [
                 'id' => $i->id,
                 'due_date' => $i->due_date?->toDateString(),
                 'promised_at' => $i->promised_at?->toDateString(),
@@ -445,10 +527,10 @@ class AgriInvestmentController extends Controller
                 'paid_amount' => (float) $i->paid_amount,
                 'remaining' => $i->remaining(),
                 'status' => $i->status,
-            ])->values(),
-        ];
-    }
-
+            ])
+            ->values(),
+    ];
+}
     /** قسط اتلغى بسبب إعادة الجدولة */
     private function replaced(AgriContract $c, $i): bool
     {
