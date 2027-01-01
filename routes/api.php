@@ -114,6 +114,9 @@ Route::middleware(['auth:sanctum', 'resolve.tenant', 'module.enabled:agri_invest
         Route::post('contracts/{contract}/installments/pay', [$agri, 'payInstallment']);
        
         Route::post('contracts/{contract}/reschedule', [AgriInvestmentController::class, 'rescheduleContract']);
+      
+        Route::get('installments', [\App\Http\Controllers\AgriInstallmentReportController::class, 'index']);
+       Route::get('installments', [\App\Http\Controllers\AgriInstallmentReportController::class, 'index']);
         });
 
 Route::middleware(['auth:sanctum', 'resolve.tenant'])
