@@ -466,13 +466,13 @@ class AgriInvestmentService
     private function returnLand(AgriContract $contract, int $planNo, float $refund, array $data): void
     {
         $closes = (bool) $contract->refund_closes_contract;
-        $plots = $contract->plots()->whereNull('returned_at')->with('crops')->lockForUpdate()->get()->keyBy('id');
+        $plots = $contract->plots()->whereNull('returned_at')->with('crops.product')->lockForUpdate()->get()->keyBy('id');
         if ($plots->isEmpty()) {
             throw new RuntimeException('كل أرض العقد راجعة بالفعل');
         }
 
         $pieces = $closes
-            ? $plots->map(fn ($plot) => $this->piece($plot, (float) $plot->feddan))->values()->all()
+            ? $plots->map(fn ($plot) => $this->piece($plot, $this->cropParts($plot, (float) $plot->feddan)))->values()->all()
             : $this->selectedPieces($plots, $data['plots'], $refund);
         $values = array_column($pieces, 'value');
 
@@ -508,7 +508,21 @@ class AgriInvestmentService
             $this->shiftTotals($contract, -$discount);
         }
         $contract->save();
-        $this->accounting->postLandReturn($contract, $planNo, $discount);
+        $this->accounting->postLandReturn($contract, $planNo, $discount, $this->describePieces($pieces));
+    }
+
+    /** "قطعة 5 (قمح 3 فدان، برسيم 2 فدان)" علشان القيد يبقى مفهوم لوحده */
+    private function describePieces(array $pieces): string
+    {
+        $text = collect($pieces)->map(function ($piece) {
+            $parts = collect($piece['crops'])->pluck('feddan', 'id');
+            $crops = $piece['plot']->crops
+                ->filter(fn ($c) => $piece['crops'] ? $parts->has($c->id) : (float) $c->feddan > self::EPS)
+                ->map(fn ($c) => trim($c->product?->name . ' ' . (float) ($parts[$c->id] ?? $c->feddan) . ' فدان'));
+            return "قطعة {$piece['plot']->plot_number} (" . $crops->implode('، ') . ')';
+        })->implode('، ');
+
+        return \Illuminate\Support\Str::limit($text, 150);
     }
 
     /** القطع اللي المستخدم اختارها، وكل قطعة بالفدادين والفلوس الراجعة عنها */
@@ -517,7 +531,9 @@ class AgriInvestmentService
         $pieces = [];
         foreach ($input as $row) {
             $plot = $plots->pull((int) $row['id']) ?? throw new RuntimeException('قطعة مش موجودة في العقد أو راجعة بالفعل');
-            $piece = $this->piece($plot, (float) $row['feddan']);
+            $piece = $this->piece($plot, empty($row['crops'])
+                ? $this->cropParts($plot, (float) ($row['feddan'] ?? 0))
+                : $this->chosenCrops($plot, $row['crops']));
             $piece['refund'] = round((float) $row['refund_amount'], 2);
             if ($piece['refund'] > $piece['value'] + 0.005) {
                 throw new RuntimeException("الراجع عن قطعة {$plot->plot_number} أكبر من قيمتها ({$piece['value']})");
@@ -525,7 +541,7 @@ class AgriInvestmentService
             $pieces[] = $piece;
         }
         if ($plots->isEmpty() && !array_filter($pieces, fn ($p) => $p['crops'])) {
-            throw new RuntimeException('اخترت كل أرض العقد، استخدم "الأرض كلها"');
+            throw new RuntimeException('اخترت كل أرض العقد، استخدم "إلغاء العقد كله"');
         }
         if (abs(array_sum(array_column($pieces, 'refund')) - $refund) > 0.005) {
             throw new RuntimeException('مجموع الراجع عن القطع لازم يساوي مبلغ الاسترجاع');
@@ -533,13 +549,48 @@ class AgriInvestmentService
         return $pieces;
     }
 
-    /** قطعة كاملة (crops = null) أو جزء منها: المحاصيل بتتقسم بنسبة الفدادين */
-    private function piece(AgriContractPlot $plot, float $feddan): array
+    /** المحاصيل اللي المستخدم اختارها من القطعة، وكل محصول بالفدادين الراجعة منه: [crop_id => feddan] */
+    private function chosenCrops(AgriContractPlot $plot, array $input): array
+    {
+        $crops = $plot->crops->keyBy('id');
+        $parts = [];
+        foreach ($input as $row) {
+            $crop = $crops->pull((int) $row['id']) ?? throw new RuntimeException("محصول مش موجود في قطعة {$plot->plot_number} أو متكرر");
+            $feddan = round((float) $row['feddan'], 3);
+            if ($feddan <= 0 || $feddan > (float) $crop->feddan + self::EPS) {
+                throw new RuntimeException("الفدادين الراجعة من {$crop->product?->name} في قطعة {$plot->plot_number} من صفر إلى " . (float) $crop->feddan);
+            }
+            $parts[$crop->id] = $feddan;
+        }
+        return $parts;
+    }
+
+    /** من غير اختيار محاصيل: الفدادين بتتوزع على محاصيل القطعة بالنسبة */
+    private function cropParts(AgriContractPlot $plot, float $feddan): array
     {
         $size = (float) $plot->feddan;
         if ($feddan <= 0 || $feddan > $size + self::EPS) {
             throw new RuntimeException("الفدادين الراجعة من قطعة {$plot->plot_number} من صفر إلى {$size}");
         }
+        $crops = $plot->crops->filter(fn ($c) => (float) $c->feddan > self::EPS)->values();
+        if ($size - $feddan <= self::EPS) {
+            return $crops->mapWithKeys(fn ($c) => [$c->id => (float) $c->feddan])->all();
+        }
+        $left = round($feddan, 3);
+        $parts = [];
+        foreach ($crops as $i => $crop) {
+            $part = $i === $crops->count() - 1 ? round($left, 3) : round((float) $crop->feddan * $feddan / $size, 3);
+            $left -= $part;
+            $parts[$crop->id] = $part;
+        }
+        return array_filter($parts, fn ($part) => $part > 0);
+    }
+
+    /** قطعة كاملة (crops = null) أو جزء منها. القيمة من سعر كل محصول راجع، مش من متوسط القطعة */
+    private function piece(AgriContractPlot $plot, array $parts): array
+    {
+        $size = (float) $plot->feddan;
+        $feddan = round(array_sum($parts), 3);
         if ($size - $feddan <= self::EPS) {
             return [
                 'plot' => $plot, 'number' => $plot->plot_number, 'feddan' => $size, 'crops' => null,
@@ -547,15 +598,18 @@ class AgriInvestmentService
             ];
         }
 
-        $feddan = round($feddan, 3);
-        $left = $feddan;
-        $last = $plot->crops->count() - 1;
         $crops = [];
-        foreach ($plot->crops->values() as $i => $crop) {
-            $part = $i === $last ? round($left, 3) : round((float) $crop->feddan * $feddan / $size, 3);
-            $left -= $part;
-            $crops[] = ['id' => $crop->id, 'feddan' => $part, 'total_price' => round((float) $crop->total_price * $feddan / $size, 2)];
+        foreach ($plot->crops->whereIn('id', array_keys($parts)) as $crop) {
+            $part = $parts[$crop->id];
+            // المحصول كله راجع ياخد سعره كامل من غير فروق تقريب
+            $whole = (float) $crop->feddan - $part <= self::EPS;
+            $crops[] = [
+                'id' => $crop->id,
+                'feddan' => $whole ? (float) $crop->feddan : $part,
+                'total_price' => $whole ? (float) $crop->total_price : round((float) $crop->total_price * $part / (float) $crop->feddan, 2),
+            ];
         }
+        $feddan = round(array_sum(array_column($crops, 'feddan')), 3);
 
         // الجزء الراجع بياخد رقم لوحده علشان يتحجز بيه: 5/1 ثم 5/2
         for ($n = 1; ; $n++) {

@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\AgriContract;
 use App\Models\AgriContractCrop;
+use App\Models\AgriContractPlot;
 use App\Models\AgriContractRefund;
 use App\Models\AgriInstallment;
 use App\Models\AgriInstallmentPayment;
@@ -361,7 +362,11 @@ class AgriReportService
 
     private function crops(Collection $contractIds): Collection
     {
-        return AgriContractCrop::query()->whereIn('agri_contract_id', $contractIds)->with('product')->get()
+        return AgriContractCrop::query()->whereIn('agri_contract_id', $contractIds)
+            // المحاصيل اللي رجعت مع أرضها مش محسوبة
+            ->where('feddan', '>', 0)
+            ->whereNotIn('agri_contract_plot_id', AgriContractPlot::query()->whereNotNull('returned_at')->select('id'))
+            ->with('product')->get()
             ->groupBy('product_id')->map(fn (Collection $rows) => [
                 'name' => $rows->first()->product?->name ?? '—',
                 'feddan' => round((float) $rows->sum('feddan'), 3),

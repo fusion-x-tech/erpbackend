@@ -299,4 +299,81 @@ class AgriRefundPlanTest extends TestCase
         $this->assertCount(1, $board('2026-03'));
         $this->assertNull(Customer::withoutGlobalScopes()->find($foreign)->deleted_at); // شركة تانية
     }
+
+    /** قمح 3 فدان بـ 900، برسيم 2 فدان بـ 300. المقدم 200 والأقساط 4 × 250 */
+    public function test_partial_return_takes_only_the_chosen_crops_and_posts_everything(): void
+    {
+        $this->seed(ChartOfAccountsSeeder::class);
+        $this->workspace('one');
+        $ids = collect(['Wheat', 'Clover'])->map(function ($name) {
+            $product = new Product();
+            $product->forceFill(['name' => $name, 'tenant_id' => $this->tenant->id])->saveQuietly();
+            return $product->id;
+        });
+        $c = $this->contract('7', ['plots' => [['agri_location_id' => $this->location->id, 'plot_number' => '7', 'feddan' => 5, 'crops' => [
+            ['product_id' => $ids[0], 'feddan' => 3, 'total_price' => 900], ['product_id' => $ids[1], 'feddan' => 2, 'total_price' => 300],
+        ]]]]);
+        $plot = $c['plots'][0];
+        [$wheat, $clover] = array_column($plot['crops'], 'id');
+        $url = "/api/agri/contracts/{$c['id']}/refund-plan";
+        $body = fn (array $crops, float $refund) => ['amount' => $refund, 'closes_contract' => false, 'count' => 2, 'first_due_date' => '2027-01-01',
+            'plots' => [['id' => $plot['id'], 'crops' => $crops, 'refund_amount' => $refund]]];
+
+        $this->postJson($url, $body([['id' => $clover, 'feddan' => 2.5]], 50))->assertStatus(422);           // أكتر من المزروع
+        $this->postJson($url, $body([['id' => 999999, 'feddan' => 1]], 50))->assertStatus(422);               // مش من القطعة
+        $this->postJson($url, $body([['id' => $clover, 'feddan' => 1], ['id' => $clover, 'feddan' => 1]], 50))->assertStatus(422);
+        $this->postJson($url, $body([['id' => $clover, 'feddan' => 2]], 301))->assertStatus(422);             // أكتر من قيمته
+        $this->postJson($url, $body([['id' => $wheat, 'feddan' => 3], ['id' => $clover, 'feddan' => 2]], 50))->assertStatus(422); // ده إلغاء كامل
+
+        // البرسيم كله + فدان قمح = 300 + 300، والعميل ياخد 100
+        $data = $this->postJson($url, $body([['id' => $clover, 'feddan' => 2], ['id' => $wheat, 'feddan' => 1]], 100))->assertCreated()->json('data');
+        $this->assertSame([['Wheat', 2, 600]], array_map(fn ($x) => [$x['product_name'], $x['feddan'] + 0, $x['total_price'] + 0], $data['plots'][0]['crops']));
+        $this->assertEquals([3, 600, 100, 600], [$data['land_returns'][0]['feddan'], $data['land_returns'][0]['value'], $data['land_returns'][0]['refund_amount'], $data['land_returns'][0]['discount']]);
+        $this->assertEqualsCanonicalizing(['Wheat', 'Clover'], array_column($data['land_returns'][0]['crops'], 'product_name'));
+        $this->assertEquals([900, 700], [$data['grand_total'], $data['remaining_amount']]); // كان 1200، نزل 500
+        $crops = collect($data['installments'])->where('type', 'crops');
+        $this->assertEquals([125, 125, 125, 125], $crops->pluck('amount')->all());
+        $this->assertEquals(700, round(collect($data['installments'])->sum('remaining'), 2));
+
+        $entry = JournalEntry::with('lines')->where('entry_number', "AGRI-LR-{$c['id']}-1")->firstOrFail();
+        $this->assertEquals([600, 600], [$entry->lines->sum('debit'), $entry->lines->sum('credit')]);
+        $this->assertStringContainsString('Clover 2', $entry->description_ar);
+        $list = $this->getJson('/api/agri/contracts?view=list')->json('data.0');
+        $this->assertEquals([5, 3, 'partial'], [$list['land_total_feddan'], $list['land_returned_feddan'], $list['land_status']]);
+
+        // العميل ياخد أول دفعة: تخرج من الخزنة وتظهر في حركاتها وفي القيود
+        $row = $data['refund_plan']['installments'][0];
+        $this->postJson("{$url}/pay", ['refund_installment_id' => $row['id'], 'amount' => 50])->assertOk();
+        $this->assertEquals(250, $this->treasury->fresh()->balance);
+        $this->postJson('/api/treasury-movement/index', [])->assertJsonPath('meta.out', 50);
+        $this->assertBooksBalance();
+
+        // إيقاف الارتجاع يرجّع المحصول اللي كان اتصفر، والأقساط لقيمتها، واللي اتصرف يبقى مديونية
+        $back = $this->postJson("{$url}/cancel")->assertOk()->json('data');
+        $this->assertEquals([[3, 900], [2, 300]], array_map(fn ($x) => [$x['feddan'], $x['total_price']], $back['plots'][0]['crops']));
+        $this->assertEquals([1500, 1250], [$back['grand_total'], $back['remaining_amount']]);
+        $this->assertSame([], $back['land_returns']);
+        $this->assertBooksBalance();
+    }
+
+    public function test_partial_return_finishes_and_the_contract_keeps_collecting(): void
+    {
+        $this->seed(ChartOfAccountsSeeder::class);
+        $this->workspace('one');
+        $c = $this->contract();
+        $url = "/api/agri/contracts/{$c['id']}/refund-plan";
+        $rows = $this->postJson($url, ['amount' => 60, 'closes_contract' => false, 'count' => 1, 'first_due_date' => '2027-01-01', 'plots' => [
+            ['id' => $c['plots'][0]['id'], 'feddan' => 1, 'refund_amount' => 60], // الطريقة القديمة: فدادين بس
+        ]])->assertCreated()->json('data.refund_plan.installments');
+        $done = $this->postJson("{$url}/pay", ['refund_installment_id' => $rows[0]['id'], 'amount' => 60])->assertOk()->json('data');
+        $this->assertSame('active', $done['status']);
+        // 1500 - 240 ارتجاع - (300 - 60) مدفوع
+        $this->assertEquals(1020, $done['remaining_amount']);
+        $this->assertEquals(1020, round(collect($done['installments'])->sum('remaining'), 2));
+        $open = collect($done['installments'])->firstWhere('status', 'pending');
+        $this->postJson("/api/agri/contracts/{$c['id']}/installments/pay", [
+            'installment_id' => $open['id'], 'amount' => $open['remaining'], 'payment_method' => 'cash', 'receipt_number' => 'AFTER-1',
+        ])->assertOk();
+        $this->assertBooksBalance();
+    }
 }

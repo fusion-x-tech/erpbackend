@@ -129,7 +129,7 @@ class AgriAccountingPostingService
      * ارتجاع أرض: القيمة اللي نزلت من على العميل خصم.
      * من ح/ خصومات ارتجاع الأرض، إلى ح/ ذمم العميل. الصرف نفسه بيتسجل لوحده في postRefund.
      */
-    public function postLandReturn(AgriContract $contract, int $planNo, float $discount): ?JournalEntry
+    public function postLandReturn(AgriContract $contract, int $planNo, float $discount, string $details = ''): ?JournalEntry
     {
         $contract->loadMissing('customer');
         $account = $this->subledger->detailAccount(
@@ -160,7 +160,7 @@ class AgriAccountingPostingService
             null,
             $contract->treasury_id,
             $contract->branch_id,
-            'خصم ارتجاع أرض للعقد ' . $contract->contract_number,
+            'خصم ارتجاع أرض للعقد ' . $contract->contract_number . ($details !== '' ? ': ' . $details : ''),
             'Land return discount for contract ' . $contract->contract_number,
         );
     }

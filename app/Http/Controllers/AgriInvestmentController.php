@@ -391,7 +391,11 @@ public function contracts(Request $request)
             'closes_contract' => 'required|boolean',
             'plots' => 'nullable|array|max:200',
             'plots.*.id' => 'required|integer|distinct',
-            'plots.*.feddan' => 'required|numeric|gt:0',
+            // المحاصيل الراجعة من كل قطعة، أو فدادين بس وتتوزع على محاصيلها بالنسبة
+            'plots.*.feddan' => 'required_without:plots.*.crops|numeric|gt:0',
+            'plots.*.crops' => 'nullable|array|max:100',
+            'plots.*.crops.*.id' => 'required|integer',
+            'plots.*.crops.*.feddan' => 'required|numeric|gt:0',
             'plots.*.refund_amount' => 'required|numeric|min:0',
             'reason' => 'nullable|string|max:500',
             'frequency' => ['nullable', Rule::in(array_keys(AgriInvestmentService::FREQUENCIES))],
@@ -458,22 +462,13 @@ private function listArray(AgriContract $c): array
         2
     );
 
-    // إجمالي مساحة الأرض في العقد
-    $landTotal = round(
-        (float) $c->plots->sum('feddan'),
-        3
-    );
+    $returns = $c->landReturns->where('status', '!=', 'cancelled');
 
-    // المساحة التي تم استرجاعها فعليًا، مع استبعاد الملغي والمحاصيل
-    $landReturned = round(
-        (float) $c->landReturns
-            ->filter(fn ($r) =>
-                $r->status !== 'cancelled'
-                && !$r->crops
-            )
-            ->sum('feddan'),
-        3
-    );
+    // جزء من قطعة رجع بيقلل مساحتها، فبنضيفه علشان الإجمالي يفضل مساحة العقد الأصلية
+    $landTotal = round((float) $c->plots->sum('feddan') + (float) $returns->filter(fn ($r) => $r->crops)->sum('feddan'), 3);
+
+    // كل اللي رجع: قطع كاملة أو محاصيل محددة منها
+    $landReturned = round((float) $returns->sum('feddan'), 3);
 
     // منع ظهور مساحة مسترجعة أكبر من مساحة العقد
     $landReturned = min($landReturned, $landTotal);
@@ -581,6 +576,20 @@ private function listArray(AgriContract $c): array
         ];
     }
 
+    /** محاصيل الأرض الراجعة بالاسم والفدادين والقيمة */
+    private function returnedCrops(AgriContract $c, $return): array
+    {
+        $crops = $c->plots->firstWhere('id', $return->agri_contract_plot_id)?->crops ?? collect();
+        $rows = $return->crops ?: $crops->filter(fn ($x) => (float) $x->feddan > 0)
+            ->map(fn ($x) => ['id' => $x->id, 'feddan' => $x->feddan, 'total_price' => $x->total_price])->values()->all();
+
+        return array_map(fn ($row) => [
+            'product_name' => $crops->firstWhere('id', $row['id'])?->product?->name,
+            'feddan' => (float) $row['feddan'],
+            'value' => (float) $row['total_price'],
+        ], $rows);
+    }
+
     private function contractArray(AgriContract $c): array
     {
         $c->loadMissing(self::RELATIONS);
@@ -618,6 +627,7 @@ private function listArray(AgriContract $c): array
                 'location_name' => $r->location?->name,
                 'plot_number' => $r->plot_number,
                 'feddan' => (float) $r->feddan,
+                'crops' => $this->returnedCrops($c, $r),
                 'value' => (float) $r->value,
                 'refund_amount' => (float) $r->refund_amount,
                 'discount' => (float) $r->discount,
@@ -645,7 +655,8 @@ private function listArray(AgriContract $c): array
                 'plot_number' => $p->plot_number,
                 'feddan' => (float) $p->feddan,
                 'returned' => in_array($p->id, $returnedPlots, false),
-                'crops' => $p->crops->map(fn ($cr) => [
+                // محصول رجع كله بيفضل في الجدول بصفر علشان الارتجاع يتعكس، ومالهوش ظهور هنا
+                'crops' => $p->crops->filter(fn ($cr) => (float) $cr->feddan > 0)->map(fn ($cr) => [
                     'id' => $cr->id,
                     'product_id' => $cr->product_id,
                     'product_name' => $cr->product?->name,
